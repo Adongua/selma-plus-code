@@ -11,6 +11,7 @@ import torch.nn.functional as F
 from fot_image.plaintext_ops import AccuracyPlainOps
 from hattention.student_checkpoint import file_sha256
 from training.model import forward
+from . import lozo_lr
 from .common import install_head, load_data, load_head, source_model
 from .data import CifarData, balanced_subset
 from .full_zo import Directions, METHODS, update
@@ -28,6 +29,8 @@ def arguments(argv):
     rates = p.add_mutually_exclusive_group()
     rates.add_argument("--lrs", type=float, nargs="+")
     rates.add_argument("--select-from", help="screen directory for fixed-endpoint LR selection")
+    rates.add_argument("--lozo-baseline", help="completed fixed 1e-6 LOZO control directory")
+    p.add_argument("--decay-after", type=int, help="last fixed step of the delayed cosine arm")
     p.add_argument("--device", choices=("cpu", "cuda"), default="cuda")
     p.add_argument("--steps", type=int, default=1200)
     p.add_argument("--batch-size", type=int, default=4)
@@ -52,6 +55,12 @@ def arguments(argv):
         p.error("lr and sigma must be finite and positive")
     if any(len(set(v)) != len(v) for v in (a.methods, a.seeds, a.lrs or [])):
         p.error("duplicate method, seed or lr")
+    if a.lozo_baseline:
+        if a.methods != ["lozo"] or a.decay_after is None or not (
+                0 < a.decay_after < a.steps and a.decay_after % a.eval_every_steps == 0):
+            p.error("use --methods lozo with --decay-after at an intermediate evaluation step")
+    elif a.decay_after is not None:
+        p.error("--decay-after requires --lozo-baseline")
     if a.device == "cuda" and not torch.cuda.is_available():
         p.error("CUDA unavailable")
     return a
@@ -110,7 +119,8 @@ def train_metrics(spec, ops, subset, zero):
 
 
 def checkpoint(root, report, run, row, params):
-    path = root / str(run["seed"]) / run["method"] / str(run["lr"]) / f"step-{row['step']:06d}.pt"
+    label = run.get("case", str(run["lr"]))
+    path = root / str(run["seed"]) / run["method"] / label / f"step-{row['step']:06d}.pt"
     path.parent.mkdir(parents=True, exist_ok=True)
     # Same names/parameters layout as the existing full-model test evaluator.
     state = dict(names=list(params), parameters=[p.cpu() for p in params.values()],
@@ -130,8 +140,9 @@ def restore(root, report, run, ops):
     if file_sha256(path) != row["sha256"]:
         raise ValueError("checkpoint checksum mismatch")
     saved = torch.load(path, map_location="cpu", weights_only=True)
+    config = run["control_config"] if row.get("from_baseline") else run["config"]
     if (saved["step"] != row["step"] or saved["names"] != list(ops.params)
-            or saved["config"] != run["config"] or saved["hashes"] != report["hashes"]):
+            or saved["config"] != config or saved["hashes"] != report["hashes"]):
         raise ValueError("incompatible checkpoint")
     values = dict(zip(saved["names"], saved["parameters"], strict=True))
     for key, value in values.items():
@@ -156,16 +167,21 @@ def train_arm(a, report, run, spec, params, data, validation, ref, subset, zero)
     root = Path(a.output)
     ops = AccuracyPlainOps(params, report["allow_gelu_out_of_range"])
     completed, stats = restore(root, report, run, ops)
+    max_abs_lr_c = run["observations"][-1]["max_abs_lr_c"] if completed else 0.
     seed, method, lr = run["seed"], run["method"], run["lr"]
     sampler = Directions(method, seed, run["config"]["rank"] or 1, a.step_interval)
     batches = training_stream(data, a, seed, completed)
     tag = dict(seed=seed, method=method, lr=lr)
+    if "case" in run:
+        tag.update(case=run["case"], schedule=run["config"]["schedule"])
     emit("arm_started", **tag, completed=completed, target=a.steps)
     for step in range(completed+1, a.steps+1):
         run["attempted_step"] = step
         epoch, owner, x, y = next(batches)
+        step_lr = lozo_lr.step_lr(run["config"], step)
         plus, minus, c = update(spec, ops, x.to(a.device), y.to(a.device), zero,
-                                sampler, step, a.sigma, lr)
+                                sampler, step, a.sigma, step_lr)
+        max_abs_lr_c = max(max_abs_lr_c, abs(step_lr*c))
         stats["samples"] += len(y)
         stats["perturbed_ce_sum"] += len(y)*(plus+minus)/2
         stats["max_abs_c"] = max(stats["max_abs_c"], abs(c))
@@ -173,7 +189,7 @@ def train_arm(a, report, run, spec, params, data, validation, ref, subset, zero)
         stats["abs_delta_sum"] += abs(plus-minus)
         if step % a.log_every == 0 or step == a.steps:
             save_report(root, report)
-            emit("training_progress", **tag, step=step, owner=owner, queries=2*step,
+            emit("training_progress", **tag, step=step, step_lr=step_lr, owner=owner, queries=2*step,
                  mean_perturbed_ce=stats["perturbed_ce_sum"]/stats["samples"],
                  max_abs_c=stats["max_abs_c"])
         if step % a.eval_every_steps and step != a.steps:
@@ -181,7 +197,7 @@ def train_arm(a, report, run, spec, params, data, validation, ref, subset, zero)
         train = train_metrics(spec, ops, subset, zero)
         val, _ = evaluate(spec, ops, validation, a, zero, step, ref)
         row = dict(step=step, epoch=epoch, queries=2*step, cumulative=dict(stats),
-                   max_abs_lr_c=lr*stats["max_abs_c"],
+                   step_lr=step_lr, max_abs_lr_c=max_abs_lr_c,
                    training_subset=train, validation=val, range_audit=ops.range_report(),
                    parameter_delta_l2=delta_norms(ops.params, params))
         checkpoint(root, report, run, row, ops.params)
@@ -189,8 +205,25 @@ def train_arm(a, report, run, spec, params, data, validation, ref, subset, zero)
         if step == a.steps:
             run["status"] = "completed"
         save_report(root, report)
-        emit("step_evaluation", **tag, step=step, queries=2*step, training_subset=train,
+        emit("step_evaluation", **tag, step=step, step_lr=step_lr, queries=2*step, training_subset=train,
              validation=val, parameter_delta_l2=row["parameter_delta_l2"])
+
+
+def seed_runs(a, report, seed):
+    if a.lozo_baseline:
+        yield from (r for r in report["runs"] if r["seed"] == seed)
+        return
+    ranks = {"mezo": None, "lozo": a.lozo_rank, "subspace-mezo": a.subspace_rank}
+    for method, lrs in report["rates"].items():
+        for lr in lrs:
+            cfg = dict(method=method, seed=seed, lr=lr, rank=ranks[method],
+                       sigma=a.sigma, interval=a.step_interval)
+            run = next((r for r in report["runs"] if r["config"] == cfg), None)
+            if run is None:
+                run = dict(method=method, seed=seed, lr=lr, config=cfg,
+                           observations=[], status="running")
+                report["runs"].append(run)
+            yield run
 
 
 @torch.no_grad()
@@ -210,55 +243,60 @@ def main(argv=None):
     hashes = {k: file_sha256(getattr(a, k)) for k in ("splits", "head", "fixed_student", "checkpoint")}
     hashes["archive"] = archive["archive_sha256"]
     hashes["validation_ids"] = hashlib.sha256(json.dumps(ids).encode()).hexdigest()
-    rates = select_rates(a, hashes)
     options = {k: v for k, v in vars(a).items() if k not in ("resume", "log_every")}
+    if a.lozo_baseline:
+        control, digest, runs = lozo_lr.load_control(a, hashes, FORMAT)
+        options["baseline_sha256"] = digest
+        fmt, rates = lozo_lr.FORMAT, None
+    else:
+        # Keep the original report and resume contract for fixed-rate studies.
+        options.pop("lozo_baseline")
+        options.pop("decay_after")
+        fmt, rates, runs = FORMAT, select_rates(a, hashes), []
     if a.resume:
         report = json.loads((root / "report.json").read_text())
-        if (report["format"] != FORMAT or report["hashes"] != hashes
+        if (report["format"] != fmt or report["hashes"] != hashes
                 or report["options"] != options or report["rates"] != rates):
             raise ValueError("resume requires identical settings, rates, data and weights")
     else:
-        root.mkdir(parents=True, mode=0o700)
-        report = dict(format=FORMAT, options=options, rates=rates, hashes=hashes, status="running",
-                      trainable_parameters=sum(p.numel() for p in params.values()), runs=[],
+        report = dict(format=fmt, options=options, rates=rates, hashes=hashes, status="running",
+                      trainable_parameters=sum(p.numel() for p in params.values()), runs=runs,
                       allow_gelu_out_of_range=bool(head["allow_plaintext_gelu_out_of_range"]),
                       scope="Plaintext validation. Training queries exclude evaluation batches.",
                       initial_training_subset={})
-        save_report(root, report)
     ops = AccuracyPlainOps(params, report["allow_gelu_out_of_range"])
     zero = params["cls"].new_zeros(spec["patches"], spec["dim"])
     initial, ref = evaluate(spec, ops, validation, a, zero, 0)
     ref_hash = hashlib.sha256(ref.numpy().tobytes()).hexdigest()
+    if a.lozo_baseline and (control["reference_sha256"] != ref_hash
+            or not math.isclose(control["initial_validation"]["loss"], initial["loss"], abs_tol=1e-8)
+            or control["allow_gelu_out_of_range"] != report["allow_gelu_out_of_range"]):
+        raise ValueError("starting validation or GeLU policy differs from LOZO control")
     if "initial_validation" in report:
         if (report["reference_sha256"] != ref_hash or
                 not math.isclose(report["initial_validation"]["loss"], initial["loss"], abs_tol=1e-8)):
             raise ValueError("starting validation changed on resume")
     report.update(initial_validation=initial, initial_range_audit=ops.range_report(), reference_sha256=ref_hash)
-    emit("initial_validation", **initial, trainable_parameters=report["trainable_parameters"], rates=rates)
-    ranks = {"mezo": None, "lozo": a.lozo_rank, "subspace-mezo": a.subspace_rank}
+    if not a.resume:
+        root.mkdir(parents=True, mode=0o700)
+        save_report(root, report)
+    emit("initial_validation", **initial, trainable_parameters=report["trainable_parameters"],
+         rates=lozo_lr.CASES if a.lozo_baseline else rates)
     for seed in a.seeds:
         subset = fixed_subset(data, a, seed)
         training = train_metrics(spec, ops, subset, zero)
         report["initial_training_subset"][str(seed)] = training
         emit("initial_training_subset", seed=seed, metrics=training)
-        for method, lrs in rates.items():
-            for lr in lrs:
-                cfg = dict(method=method, seed=seed, lr=lr, rank=ranks[method],
-                           sigma=a.sigma, interval=a.step_interval)
-                run = next((r for r in report["runs"] if r["config"] == cfg), None)
-                if run is None:
-                    run = dict(method=method, seed=seed, lr=lr, config=cfg,
-                               observations=[], status="running")
-                    report["runs"].append(run)
-                if run["status"] != "running":
-                    continue
+        for run in seed_runs(a, report, seed):
+            if run["status"] != "running":
+                continue
+            save_report(root, report)
+            try:
+                train_arm(a, report, run, spec, params, data, validation, ref, subset, zero)
+            except ArithmeticError as exc:
+                run.update(status="range_failure", error=str(exc))
                 save_report(root, report)
-                try:
-                    train_arm(a, report, run, spec, params, data, validation, ref, subset, zero)
-                except ArithmeticError as exc:
-                    run.update(status="range_failure", error=str(exc))
-                    save_report(root, report)
-                    emit("range_failure", **cfg, step=run["attempted_step"], error=str(exc))
+                emit("range_failure", **run["config"], step=run["attempted_step"], error=str(exc))
     failed = any(r["status"] != "completed" for r in report["runs"])
     report.update(status="range_failure" if failed else "completed", summary=summary(report))
     save_report(root, report)

@@ -51,6 +51,41 @@ bash s-vit/fot_transfer/run_full_zo.sh status confirm
 - `parameter_delta_l2` 分别给出骨干、分类头相对初始参数的变化。`checkpoint` 指向该次完整模型快照，`sha256` 用于恢复校验。单个快照约 22 MB。
 - `cumulative.max_abs_c`、`cumulative.abs_c_above_8`、`max_abs_lr_c` 记录截至当前步的系数最大绝对值、绝对值超过旧提示方案阈值 8 的次数、学习率乘系数的最大绝对值。这些统计用于三方定点设计，明文运行不据此裁剪。GeLU 范围审计覆盖该组的扰动与评估前向，初始验证另记。三方定点范围和实际通信成本须单独验证。
 
+## LOZO 学习率对照
+
+在 CIFAR-10 上比较五种学习率设置，检查第 4,800 步之后的准确率回落能否缓解。三次重复沿用种子 20261108、20261109、20261110。每个种子固定训练样本顺序和扰动方向。批大小 4，秩 4，扰动尺度 0.001，投影刷新间隔 100。每组训练一个 epoch，共 10,002 步，包含各方末尾的小批次。
+
+| 组 | 初始学习率 | 调度 | 每个种子新增训练前向 |
+|---|---:|---|---:|
+| A | 1e-6 | 固定，直接读取已完成的对照 | 0 |
+| B | 5e-7 | 固定 | 20,004 |
+| C | 3e-7 | 固定 | 20,004 |
+| D | 1e-6 | 从第 1 步开始余弦衰减 | 20,004 |
+| E | 1e-6 | 复用 A 的前 4,800 步，此后余弦衰减 | 10,404 |
+
+保留之前的 `lozo-epoch1-v1/screen/report.json` 和各个种子的 `step-004800.pt`。程序先核对输入哈希、超参数、验证集、初始预测和三个快照的校验和。E 从第 4,801 步继续训练，恢复模型、累计统计和 GeLU 审计，按原始步号重建样本顺序和扰动。原目录只读。新实验合计增加 211,248 次训练批前向，固定训练子集与验证查询另计。
+
+```bash
+cd "$HOME/home/selma-plus-code"
+conda activate selma-plus
+git pull --ff-only origin main
+export LOZO_BASELINE="$HOME/home/tmp/lozo-epoch1-v1/screen"
+export FULL_ZO_OUT="$HOME/home/tmp/lozo-lr-v1"
+CUDA_VISIBLE_DEVICES=0 bash s-vit/fot_transfer/run_full_zo.sh lozo-lr
+```
+
+中断后，在相同环境和路径下给训练命令追加 `--resume`。已完成的组自动跳过，其他组从最近的验证快照继续。另一个终端可随时查看汇总。
+
+```bash
+cd "$HOME/home/selma-plus-code"
+conda activate selma-plus
+FULL_ZO_OUT="$HOME/home/tmp/lozo-lr-v1" bash s-vit/fot_transfer/run_full_zo.sh status lozo-lr
+```
+
+D、E 的最后一个初始学习率步分别为 `s = 1` 和 `s = 4800`。之后第 t 步的学习率为 `lr * (1 + cos(pi * (t-s)/(10003-s))) / 2`，在最后一次更新后降至零。日志中的 `lr` 是初值，`step_lr` 是当步实际值。`max_abs_lr_c` 统计各步学习率与系数乘积的绝对值最大值。
+
+结果写入 `$FULL_ZO_OUT/lozo-lr/report.json`。先比较第 10,002 步的三种子验证 Top-1、样本标准差、CE 和相对 A 组末步的配对差值。再比较各组与自身第 4,800 步的变化，以及相对 A 组第 4,800 步早停的收益。最高平均 Top-1 在同一验证步跨种子计算，打平时优先选平均 CE 较低、步数较小的记录。训练和汇总均不读取官方测试集。
+
 ## 测试
 
 ```bash

@@ -15,10 +15,22 @@ from fot_image.plaintext_ops import AccuracyPlainOps
 from training.model import fixture, forward
 from . import full_zo as zo
 from . import full_zo_study as study
+from . import lozo_lr
 from .data import CifarData
 
 
 class DirectionTests(unittest.TestCase):
+    def test_cosine_at_production_boundaries(self):
+        cfg = dict(lr=1e-6, steps=10002, schedule="cosine", decay_after=0)
+        self.assertEqual(lozo_lr.step_lr(cfg, 1), 1e-6)
+        self.assertAlmostEqual(lozo_lr.step_lr(cfg, 5002), 5e-7, places=18)
+        cfg.update(schedule="delayed-cosine", decay_after=4800)
+        self.assertEqual(lozo_lr.step_lr(cfg, 4800), 1e-6)
+        self.assertLess(lozo_lr.step_lr(cfg, 4801), 1e-6)
+        self.assertGreater(lozo_lr.step_lr(cfg, 10002), 0.)
+        self.assertEqual(lozo_lr.step_lr(cfg, 10003), 0.)
+        self.assertEqual(lozo_lr.step_lr({"lr": 3e-7}, 10002), 3e-7)
+
     def setUp(self):
         torch.set_num_threads(1)
         self.spec, self.params = fixture()
@@ -196,3 +208,74 @@ class PanelTests(unittest.TestCase):
         report = json.loads((self.root / "failed/report.json").read_text())
         self.assertEqual(report["status"], "range_failure")
         self.assertEqual([g["method"] for g in report["summary"]], ["lozo", "subspace-mezo"])
+
+    def lr_control(self, *extra):
+        report = self.exercise("baseline", "--methods", "lozo", "--lrs", "1e-6", *extra)
+        # Simulate the original v1 report from before step_lr was logged.
+        for run in report["runs"]:
+            for row in run["observations"]:
+                row.pop("step_lr")
+        study.save_report(self.root / "baseline", report)
+        return ["--methods", "lozo", "--lozo-baseline", str(self.root / "baseline"),
+                "--decay-after", "2", *extra]
+
+    def test_lr_paired_queries_and_control_unchanged(self):
+        flags = self.lr_control("--seeds", "7", "8")
+        source = self.root / "baseline/report.json"
+        initial = source.read_bytes()
+        with patch.object(zo, "forward", wraps=forward) as calls:
+            report = self.exercise("lr", *flags)
+        self.assertEqual(source.read_bytes(), initial)
+        self.assertEqual(calls.call_count, 2 * 2 * (7*3 + 5))
+        self.assertEqual([g["new_queries"] for g in report["summary"]], [0, 28, 28, 28, 20])
+        self.assertEqual(len(list((self.root / "lr").rglob("*.pt"))), 2*(3*4 + 3))
+        for group in report["summary"]:
+            self.assertEqual([r["step"] for r in group["curve"]], [2, 4, 6, 7])
+            self.assertEqual(len(group["vs_control_pp"]), 2)
+        self.assertEqual(report["summary"][0]["pivot"], report["summary"][4]["pivot"])
+        report["runs"][-1]["status"] = "running"
+        self.assertEqual([g["case"] for g in study.summary(report)], list("ABCD"))
+
+    def test_delayed_fork_matches_training_from_scratch_and_restart(self):
+        flags = self.lr_control()
+        normal = self.exercise("normal", *flags)
+        delayed = normal["runs"][-1]
+        rate = lozo_lr.step_lr
+        with patch.object(lozo_lr, "step_lr", side_effect=lambda cfg, t: rate(delayed["config"], t)):
+            direct = self.exercise("direct", "--methods", "lozo", "--lrs", "1e-6")
+        for a, b in zip(delayed["observations"], direct["runs"][0]["observations"], strict=True):
+            for k in ("training_subset", "validation", "range_audit", "parameter_delta_l2",
+                      "max_abs_lr_c", "step_lr", "cumulative"):
+                self.assertEqual(a[k], b[k], k)
+        calls = 0
+
+        def interrupt(*args):
+            nonlocal calls
+            calls += 1
+            if calls == 24:  # E has written its first own snapshot at step 4.
+                raise KeyboardInterrupt()
+            return zo.update(*args)
+
+        with patch.object(study, "update", side_effect=interrupt), self.assertRaises(KeyboardInterrupt):
+            self.exercise("restart", *flags)
+        with self.assertRaisesRegex(ValueError, "identical settings"):
+            self.exercise("restart", *flags, "--resume", "--decay-after", "4")
+        with patch.object(study, "update", wraps=zo.update) as calls_after:
+            resumed = self.exercise("restart", *flags, "--resume")
+        self.assertEqual(calls_after.call_count, 3)
+        self.assertEqual(normal["summary"], resumed["summary"])
+        last = resumed["runs"][-1]["observations"][-1]
+        self.assertEqual(delayed["observations"][-1]["max_abs_lr_c"], last["max_abs_lr_c"])
+        self.assertGreaterEqual(last["max_abs_lr_c"], delayed["observations"][0]["max_abs_lr_c"])
+
+    def test_control_rejected_before_training(self):
+        flags = self.lr_control()
+        with self.assertRaisesRegex(ValueError, "batch_size"):
+            self.exercise("bad-batch", *flags, "--batch-size", "3")
+        with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+            self.exercise("bad-fork", *flags, "--decay-after", "3")
+        snap = next((self.root / "baseline").rglob("step-000002.pt"))
+        snap.write_bytes(b"bad")
+        with patch.object(study, "update") as calls, self.assertRaisesRegex(ValueError, "checksum"):
+            self.exercise("bad-hash", *flags)
+        calls.assert_not_called()

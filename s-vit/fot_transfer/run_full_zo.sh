@@ -19,10 +19,16 @@ case "$stage" in
   confirm)
     config=(--steps 4800 --eval-every-steps 1200 --seeds 20261108 20261109 20261110
             --select-from "$root/screen") ;;
+  lozo-lr)
+    config=(--methods lozo --seeds 20261108 20261109 20261110
+            --steps 10002 --eval-every-steps 1200 --log-every 100
+            --batch-size 4 --sigma 0.001 --lozo-rank 4 --step-interval 100
+            --lozo-baseline "${LOZO_BASELINE:-$work/lozo-epoch1-v1/screen}"
+            --decay-after 4800) ;;
   status)
     exec python -m fot_transfer.full_zo_report "$root/${1:-screen}" ;;
   *)
-    echo "usage: bash run_full_zo.sh {smoke|screen|confirm|status [stage]} [flags]" >&2
+    echo "usage: bash run_full_zo.sh {smoke|screen|confirm|lozo-lr|status [stage]} [flags]" >&2
     exit 2 ;;
 esac
 exec python -u -m fot_transfer.full_zo_study \

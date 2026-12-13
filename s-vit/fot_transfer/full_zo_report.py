@@ -4,12 +4,19 @@ import json
 import statistics
 from pathlib import Path
 
+if __package__:
+    from . import lozo_lr
+else:  # Allow inspecting a report directly with python path/to/full_zo_report.py.
+    import lozo_lr
+
 
 FORMAT = "cifar10_full_zo_sgd_v1"
 
 
 def summary(report):
     """Report only completed, seed-matched final steps. Keep failures visible."""
+    if report["format"] == lozo_lr.FORMAT:
+        return lozo_lr.summary(report)
     initial = report["initial_validation"]
     groups = []
     for method, rates in report["rates"].items():
@@ -29,6 +36,8 @@ def summary(report):
 
 
 def show(report):
+    if report["format"] == lozo_lr.FORMAT:
+        return lozo_lr.show(report)
     if report["format"] != FORMAT:
         raise ValueError("not a full-model ZO report")
     a = report["options"]
