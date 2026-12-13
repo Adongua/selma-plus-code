@@ -1,0 +1,34 @@
+#!/usr/bin/env bash
+# Run from a selma-plus environment. All data paths can also be supplied locally.
+set -euo pipefail
+repo=$(cd "$(dirname "$0")/../.." && pwd)
+work="$HOME/home/tmp"
+root="${FULL_ZO_OUT:-$work/full-zo-cifar10-v1}"
+export PYTHONPATH="$repo/s-vit:$repo/CrypTen-main/benchmarks${PYTHONPATH:+:$PYTHONPATH}"
+export OMP_NUM_THREADS=1
+export CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES-0}"
+
+stage="${1:-screen}"
+if [[ $# -gt 0 ]]; then shift; fi
+case "$stage" in
+  smoke)
+    config=(--steps 4 --step-interval 3 --train-eval-samples 16 --val-samples 100
+            --eval-every-steps 4 --log-every 1 --lrs 1e-6) ;;
+  screen)
+    config=(--steps 1200 --eval-every-steps 600 --seeds 20261107) ;;
+  confirm)
+    config=(--steps 4800 --eval-every-steps 1200 --seeds 20261108 20261109 20261110
+            --select-from "$root/screen") ;;
+  status)
+    exec python -m fot_transfer.full_zo_report "$root/${1:-screen}" ;;
+  *)
+    echo "usage: bash run_full_zo.sh {smoke|screen|confirm|status [stage]} [flags]" >&2
+    exit 2 ;;
+esac
+exec python -u -m fot_transfer.full_zo_study \
+  --archive "$HOME/home/datasets/cifar-10-python.tar.gz" \
+  --splits "$work/cifar10-transfer-splits-v1.json" \
+  --checkpoint "$repo/mpcvit/mpcvit_checkpoints/mpcvit_tinyimagenet-0.3-kd.pth.tar" \
+  --fixed-student "$work/hattention-distill-0.5-resume200-v1/epoch-0189.pt" \
+  --mpcvit-root "$repo/mpcvit" --head "$work/cifar10-transfer-head-v1/head.pt" \
+  --output "$root/$stage" "${config[@]}" "$@"

@@ -1,0 +1,271 @@
+"""Paired CIFAR-10 full-model ZO-SGD. No prompts, backprop or official test data."""
+import argparse
+import hashlib
+import json
+import math
+from pathlib import Path
+
+import torch
+import torch.nn.functional as F
+
+from fot_image.plaintext_ops import AccuracyPlainOps
+from hattention.student_checkpoint import file_sha256
+from training.model import forward
+from .common import install_head, load_data, load_head, source_model
+from .data import CifarData, balanced_subset
+from .full_zo import Directions, METHODS, update
+from .full_zo_report import FORMAT, show, summary
+from .grid_fot import evaluate, save_report, training_stream
+from .train import emit
+
+
+def arguments(argv):
+    p = argparse.ArgumentParser(description=__doc__)
+    for key in ("archive", "splits", "checkpoint", "fixed-student", "mpcvit-root", "head", "output"):
+        p.add_argument("--" + key, required=True)
+    p.add_argument("--methods", choices=METHODS, nargs="+", default=list(METHODS))
+    p.add_argument("--seeds", type=int, nargs="+", default=[20261107])
+    rates = p.add_mutually_exclusive_group()
+    rates.add_argument("--lrs", type=float, nargs="+")
+    rates.add_argument("--select-from", help="screen directory for fixed-endpoint LR selection")
+    p.add_argument("--device", choices=("cpu", "cuda"), default="cuda")
+    p.add_argument("--steps", type=int, default=1200)
+    p.add_argument("--batch-size", type=int, default=4)
+    p.add_argument("--eval-batch-size", type=int, default=16)
+    p.add_argument("--val-samples", type=int, default=5000)
+    p.add_argument("--train-eval-samples", type=int, default=256)
+    p.add_argument("--eval-every-steps", type=int, default=600)
+    p.add_argument("--log-every", type=int, default=50)
+    p.add_argument("--sigma", type=float, default=.001)
+    p.add_argument("--lozo-rank", type=int, default=4)
+    p.add_argument("--subspace-rank", type=int, default=64)
+    p.add_argument("--step-interval", type=int, default=100)
+    p.add_argument("--threads", type=int, default=1)
+    p.add_argument("--resume", action="store_true")
+    a = p.parse_args(argv)
+    if min(a.steps, a.batch_size, a.eval_batch_size, a.val_samples, a.eval_every_steps,
+           a.log_every, a.lozo_rank, a.subspace_rank, a.step_interval, a.threads) < 1:
+        p.error("counts must be positive")
+    if a.train_eval_samples < 0 or min(a.seeds) < 0:
+        p.error("negative training subset size or seed")
+    if any(not 0 < v < math.inf for v in [a.sigma, *(a.lrs or [])]):
+        p.error("lr and sigma must be finite and positive")
+    if any(len(set(v)) != len(v) for v in (a.methods, a.seeds, a.lrs or [])):
+        p.error("duplicate method, seed or lr")
+    if a.device == "cuda" and not torch.cuda.is_available():
+        p.error("CUDA unavailable")
+    return a
+
+
+def select_rates(a, hashes):
+    if not a.select_from:
+        # The projected perturbation has a smaller norm on most weight matrices.
+        defaults = {"mezo": [3e-7, 1e-6, 3e-6], "lozo": [3e-7, 1e-6, 3e-6],
+                    "subspace-mezo": [1e-6, 3e-6, 1e-5]}
+        return {method: a.lrs or defaults[method] for method in a.methods}
+    path = Path(a.select_from) / "report.json"
+    screen = json.loads(path.read_text())
+    keys = ("batch_size", "sigma", "lozo_rank", "subspace_rank", "step_interval")
+    if (screen["format"] != FORMAT or screen["hashes"] != hashes
+            or screen["status"] not in ("completed", "range_failure")
+            or any(screen["options"][k] != getattr(a, k) for k in keys)):
+        raise ValueError("screen must be finished with matching inputs and optimizer settings")
+    if set(a.seeds).intersection(screen["options"]["seeds"]):
+        raise ValueError("use separate confirmation seeds")
+    rates = {}
+    for method in a.methods:
+        complete = [g for g in summary(screen) if g["method"] == method]
+        if not complete:
+            raise ValueError(f"no complete screen for {method}, check numerical failures")
+        best = max(complete, key=lambda g: (g["top1"], -g["loss"], -g["lr"]))
+        rates[method] = [best["lr"]]
+    return rates
+
+
+def fixed_subset(data, a, seed):
+    # First examples of this seed's training stream, shared by every arm.
+    if a.train_eval_samples > sum(len(data[f"party-{i}"]) for i in range(3)):
+        raise ValueError("training subset exceeds one epoch")
+    remaining = a.train_eval_samples
+    batches = training_stream(data, a, seed, 0)
+    subset = []
+    while remaining:
+        _, _, x, y = next(batches)
+        take = min(remaining, len(y))
+        subset.append((x[:take].to(a.device), y[:take].to(a.device)))
+        remaining -= take
+    return subset
+
+
+def train_metrics(spec, ops, subset, zero):
+    if not subset:
+        return None
+    count = correct = loss = 0
+    for x, y in subset:
+        logits = forward(spec, ops, x, zero)
+        loss += F.cross_entropy(logits, y, reduction="sum").item()
+        correct += int(logits.argmax(1).eq(y).sum())
+        count += len(y)
+    return dict(samples=count, top1=correct/count, loss=loss/count, batch_queries=len(subset))
+
+
+def checkpoint(root, report, run, row, params):
+    path = root / str(run["seed"]) / run["method"] / str(run["lr"]) / f"step-{row['step']:06d}.pt"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    # Same names/parameters layout as the existing full-model test evaluator.
+    state = dict(names=list(params), parameters=[p.cpu() for p in params.values()],
+                 step=row["step"], epoch=row["epoch"], config=run["config"], hashes=report["hashes"])
+    tmp = path.with_suffix(".tmp")
+    torch.save(state, tmp)
+    tmp.replace(path)
+    row.update(checkpoint=str(path.relative_to(root)), sha256=file_sha256(path))
+
+
+def restore(root, report, run, ops):
+    if not run["observations"]:
+        return 0, dict(samples=0, perturbed_ce_sum=0., max_abs_c=0., abs_delta_sum=0.,
+                       abs_c_above_8=0)
+    row = run["observations"][-1]
+    path = root / row["checkpoint"]
+    if file_sha256(path) != row["sha256"]:
+        raise ValueError("checkpoint checksum mismatch")
+    saved = torch.load(path, map_location="cpu", weights_only=True)
+    if (saved["step"] != row["step"] or saved["names"] != list(ops.params)
+            or saved["config"] != run["config"] or saved["hashes"] != report["hashes"]):
+        raise ValueError("incompatible checkpoint")
+    values = dict(zip(saved["names"], saved["parameters"], strict=True))
+    for key, value in values.items():
+        if value.shape != ops.params[key].shape or value.dtype != ops.params[key].dtype:
+            raise ValueError("checkpoint parameter mismatch")
+    ops.params = {k: p.to(ops.params[k].device) for k, p in values.items()}
+    for key in ("gelu_out_of_range_calls", "gelu_out_of_range_elements", "gelu_max_abs"):
+        setattr(ops, key, row["range_audit"][key])
+    return row["step"], dict(row["cumulative"])
+
+
+def delta_norms(params, original):
+    result = {}
+    for group in ("backbone", "head"):
+        norms = [torch.linalg.vector_norm(p-original[k]) for k, p in params.items()
+                 if k.startswith("head.") == (group == "head")]
+        result[group] = torch.linalg.vector_norm(torch.stack(norms)).item()
+    return result
+
+
+def train_arm(a, report, run, spec, params, data, validation, ref, subset, zero):
+    root = Path(a.output)
+    ops = AccuracyPlainOps(params, report["allow_gelu_out_of_range"])
+    completed, stats = restore(root, report, run, ops)
+    seed, method, lr = run["seed"], run["method"], run["lr"]
+    sampler = Directions(method, seed, run["config"]["rank"] or 1, a.step_interval)
+    batches = training_stream(data, a, seed, completed)
+    tag = dict(seed=seed, method=method, lr=lr)
+    emit("arm_started", **tag, completed=completed, target=a.steps)
+    for step in range(completed+1, a.steps+1):
+        run["attempted_step"] = step
+        epoch, owner, x, y = next(batches)
+        plus, minus, c = update(spec, ops, x.to(a.device), y.to(a.device), zero,
+                                sampler, step, a.sigma, lr)
+        stats["samples"] += len(y)
+        stats["perturbed_ce_sum"] += len(y)*(plus+minus)/2
+        stats["max_abs_c"] = max(stats["max_abs_c"], abs(c))
+        stats["abs_c_above_8"] += int(abs(c) > 8)
+        stats["abs_delta_sum"] += abs(plus-minus)
+        if step % a.log_every == 0 or step == a.steps:
+            save_report(root, report)
+            emit("training_progress", **tag, step=step, owner=owner, queries=2*step,
+                 mean_perturbed_ce=stats["perturbed_ce_sum"]/stats["samples"],
+                 max_abs_c=stats["max_abs_c"])
+        if step % a.eval_every_steps and step != a.steps:
+            continue
+        train = train_metrics(spec, ops, subset, zero)
+        val, _ = evaluate(spec, ops, validation, a, zero, step, ref)
+        row = dict(step=step, epoch=epoch, queries=2*step, cumulative=dict(stats),
+                   max_abs_lr_c=lr*stats["max_abs_c"],
+                   training_subset=train, validation=val, range_audit=ops.range_report(),
+                   parameter_delta_l2=delta_norms(ops.params, params))
+        checkpoint(root, report, run, row, ops.params)
+        run["observations"].append(row)
+        if step == a.steps:
+            run["status"] = "completed"
+        save_report(root, report)
+        emit("step_evaluation", **tag, step=step, queries=2*step, training_subset=train,
+             validation=val, parameter_delta_l2=row["parameter_delta_l2"])
+
+
+@torch.no_grad()
+def main(argv=None):
+    a = arguments(argv)
+    torch.set_num_threads(a.threads)
+    root = Path(a.output)
+    if root.exists() and not a.resume:
+        raise FileExistsError("use a new output directory or --resume")
+    emit("loading", methods=a.methods, seeds=a.seeds, steps=a.steps)
+    archive, split, data = load_data(a.archive, a.splits, include_test=False)
+    head = load_head(a, split)
+    spec, params = install_head(*source_model(a), head)
+    params = {k: v.detach().to(a.device) for k, v in params.items()}
+    ids = balanced_subset(data["val"].indices, archive["train"][1], a.val_samples)
+    validation = CifarData(archive, "train", ids, image_size=spec["image_shape"][-1])
+    hashes = {k: file_sha256(getattr(a, k)) for k in ("splits", "head", "fixed_student", "checkpoint")}
+    hashes["archive"] = archive["archive_sha256"]
+    hashes["validation_ids"] = hashlib.sha256(json.dumps(ids).encode()).hexdigest()
+    rates = select_rates(a, hashes)
+    options = {k: v for k, v in vars(a).items() if k not in ("resume", "log_every")}
+    if a.resume:
+        report = json.loads((root / "report.json").read_text())
+        if (report["format"] != FORMAT or report["hashes"] != hashes
+                or report["options"] != options or report["rates"] != rates):
+            raise ValueError("resume requires identical settings, rates, data and weights")
+    else:
+        root.mkdir(parents=True, mode=0o700)
+        report = dict(format=FORMAT, options=options, rates=rates, hashes=hashes, status="running",
+                      trainable_parameters=sum(p.numel() for p in params.values()), runs=[],
+                      allow_gelu_out_of_range=bool(head["allow_plaintext_gelu_out_of_range"]),
+                      scope="Plaintext validation. Training queries exclude evaluation batches.",
+                      initial_training_subset={})
+        save_report(root, report)
+    ops = AccuracyPlainOps(params, report["allow_gelu_out_of_range"])
+    zero = params["cls"].new_zeros(spec["patches"], spec["dim"])
+    initial, ref = evaluate(spec, ops, validation, a, zero, 0)
+    ref_hash = hashlib.sha256(ref.numpy().tobytes()).hexdigest()
+    if "initial_validation" in report:
+        if (report["reference_sha256"] != ref_hash or
+                not math.isclose(report["initial_validation"]["loss"], initial["loss"], abs_tol=1e-8)):
+            raise ValueError("starting validation changed on resume")
+    report.update(initial_validation=initial, initial_range_audit=ops.range_report(), reference_sha256=ref_hash)
+    emit("initial_validation", **initial, trainable_parameters=report["trainable_parameters"], rates=rates)
+    ranks = {"mezo": None, "lozo": a.lozo_rank, "subspace-mezo": a.subspace_rank}
+    for seed in a.seeds:
+        subset = fixed_subset(data, a, seed)
+        training = train_metrics(spec, ops, subset, zero)
+        report["initial_training_subset"][str(seed)] = training
+        emit("initial_training_subset", seed=seed, metrics=training)
+        for method, lrs in rates.items():
+            for lr in lrs:
+                cfg = dict(method=method, seed=seed, lr=lr, rank=ranks[method],
+                           sigma=a.sigma, interval=a.step_interval)
+                run = next((r for r in report["runs"] if r["config"] == cfg), None)
+                if run is None:
+                    run = dict(method=method, seed=seed, lr=lr, config=cfg,
+                               observations=[], status="running")
+                    report["runs"].append(run)
+                if run["status"] != "running":
+                    continue
+                save_report(root, report)
+                try:
+                    train_arm(a, report, run, spec, params, data, validation, ref, subset, zero)
+                except ArithmeticError as exc:
+                    run.update(status="range_failure", error=str(exc))
+                    save_report(root, report)
+                    emit("range_failure", **cfg, step=run["attempted_step"], error=str(exc))
+    failed = any(r["status"] != "completed" for r in report["runs"])
+    report.update(status="range_failure" if failed else "completed", summary=summary(report))
+    save_report(root, report)
+    show(report)
+    if failed:
+        raise SystemExit("Some runs exceeded numerical bounds. Check report.json.")
+
+
+if __name__ == "__main__":
+    main()
