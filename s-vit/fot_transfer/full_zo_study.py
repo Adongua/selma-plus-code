@@ -11,7 +11,7 @@ import torch.nn.functional as F
 from fot_image.plaintext_ops import AccuracyPlainOps
 from hattention.student_checkpoint import file_sha256
 from training.model import forward
-from . import lozo_lr, lozo_sweep
+from . import lozo_lr, lozo_sigma_batch, lozo_sweep
 from .common import install_head, load_data, load_head, source_model
 from .data import CifarData, balanced_subset
 from .full_zo import Directions, METHODS, update
@@ -31,6 +31,7 @@ def arguments(argv):
     rates.add_argument("--select-from", help="screen directory for fixed-endpoint LR selection")
     rates.add_argument("--lozo-baseline", help="completed fixed 1e-6 LOZO control directory")
     rates.add_argument("--lozo-sweep-from", help="completed learning-rate panel with cosine D control")
+    rates.add_argument("--lozo-sigma-batch-from", help="LOZO LR panel with D control for sigma and batch size")
     p.add_argument("--cosine-steps", type=int, help="original cosine horizon for the LOZO sweep")
     p.add_argument("--decay-after", type=int, help="last fixed step of the delayed cosine arm")
     p.add_argument("--device", choices=("cpu", "cuda"), default="cuda")
@@ -63,12 +64,14 @@ def arguments(argv):
             p.error("use --methods lozo with --decay-after at an intermediate evaluation step")
     elif a.decay_after is not None:
         p.error("--decay-after requires --lozo-baseline")
-    if a.lozo_sweep_from:
+    if a.lozo_sweep_from or a.lozo_sigma_batch_from:
         if (a.methods != ["lozo"] or (a.lozo_rank, a.step_interval) != lozo_sweep.CONTROL
                 or not a.cosine_steps or a.steps >= a.cosine_steps or a.steps % a.eval_every_steps):
             p.error("LOZO sweep requires --methods lozo, r4/v100, and an evaluation step before --cosine-steps")
+        if a.lozo_sigma_batch_from and (a.sigma, a.batch_size) != lozo_sigma_batch.CONTROL:
+            p.error("sigma/batch control requires sigma=0.001 and batch size 4")
     elif a.cosine_steps is not None:
-        p.error("--cosine-steps requires --lozo-sweep-from")
+        p.error("--cosine-steps requires a LOZO sweep")
     if a.device == "cuda" and not torch.cuda.is_available():
         p.error("CUDA unavailable")
     return a
@@ -178,8 +181,12 @@ def train_arm(a, report, run, spec, params, data, validation, ref, subset, zero)
     max_abs_lr_c = run["observations"][-1]["max_abs_lr_c"] if completed else 0.
     seed, method, lr = run["seed"], run["method"], run["lr"]
     sampler = Directions(method, seed, run["config"]["rank"] or 1, run["config"]["interval"])
-    batches = training_stream(data, a, seed, completed)
-    tag = dict(seed=seed, method=method, lr=lr)
+    sigma = run["config"]["sigma"]
+    batch_size = run["config"].get("batch_size", a.batch_size)
+    # Only training follows the arm's batch size. The diagnostic subset stays fixed.
+    stream_args = argparse.Namespace(batch_size=batch_size)
+    batches = training_stream(data, stream_args, seed, completed)
+    tag = dict(seed=seed, method=method, lr=lr, sigma=sigma, batch_size=batch_size)
     if "case" in run:
         tag.update(case=run["case"], schedule=run["config"]["schedule"],
                    rank=sampler.rank, interval=sampler.interval)
@@ -189,7 +196,7 @@ def train_arm(a, report, run, spec, params, data, validation, ref, subset, zero)
         epoch, owner, x, y = next(batches)
         step_lr = lozo_lr.step_lr(run["config"], step)
         plus, minus, c = update(spec, ops, x.to(a.device), y.to(a.device), zero,
-                                sampler, step, a.sigma, step_lr)
+                                sampler, step, sigma, step_lr)
         max_abs_lr_c = max(max_abs_lr_c, abs(step_lr*c))
         stats["samples"] += len(y)
         stats["perturbed_ce_sum"] += len(y)*(plus+minus)/2
@@ -199,9 +206,10 @@ def train_arm(a, report, run, spec, params, data, validation, ref, subset, zero)
         if step % a.log_every == 0 or step == a.steps:
             save_report(root, report)
             emit("training_progress", **tag, step=step, step_lr=step_lr, owner=owner, queries=2*step,
+                 samples=stats["samples"],
                  mean_perturbed_ce=stats["perturbed_ce_sum"]/stats["samples"],
                  max_abs_c=stats["max_abs_c"])
-        if step % a.eval_every_steps and step != a.steps:
+        if step % a.eval_every_steps and step != a.steps and step != run.get("sample_step"):
             continue
         train = train_metrics(spec, ops, subset, zero)
         val, _ = evaluate(spec, ops, validation, a, zero, step, ref)
@@ -214,12 +222,13 @@ def train_arm(a, report, run, spec, params, data, validation, ref, subset, zero)
         if step == a.steps:
             run["status"] = "completed"
         save_report(root, report)
-        emit("step_evaluation", **tag, step=step, step_lr=step_lr, queries=2*step, training_subset=train,
+        emit("step_evaluation", **tag, step=step, step_lr=step_lr, queries=2*step,
+             samples=stats["samples"], training_subset=train,
              validation=val, parameter_delta_l2=row["parameter_delta_l2"])
 
 
 def seed_runs(a, report, seed):
-    if a.lozo_baseline or a.lozo_sweep_from:
+    if report["rates"] is None:
         yield from (r for r in report["runs"] if r["seed"] == seed)
         return
     ranks = {"mezo": None, "lozo": a.lozo_rank, "subspace-mezo": a.subspace_rank}
@@ -253,13 +262,19 @@ def main(argv=None):
     hashes["archive"] = archive["archive_sha256"]
     hashes["validation_ids"] = hashlib.sha256(json.dumps(ids).encode()).hexdigest()
     options = {k: v for k, v in vars(a).items() if k not in ("resume", "log_every")}
+    if not a.lozo_sigma_batch_from:
+        options.pop("lozo_sigma_batch_from")
     if not a.lozo_sweep_from:
         options.pop("lozo_sweep_from")
+    if not (a.lozo_sweep_from or a.lozo_sigma_batch_from):
         options.pop("cosine_steps")
-    if a.lozo_sweep_from:
-        control, digest, runs = lozo_sweep.load_control(options, hashes)
+    sweep = lozo_sigma_batch if a.lozo_sigma_batch_from else lozo_sweep if a.lozo_sweep_from else None
+    if sweep:
+        if a.lozo_sigma_batch_from and a.steps*a.batch_size > 3*min(len(data[f"party-{i}"]) for i in range(3)):
+            raise ValueError("equal-sample baseline must fit within each party's first epoch")
+        control, digest, runs = sweep.load_control(options, hashes)
         options["sweep_source_sha256"] = digest
-        fmt, rates = lozo_sweep.FORMAT, None
+        fmt, rates = sweep.FORMAT, None
     elif a.lozo_baseline:
         control, digest, runs = lozo_lr.load_control(a, hashes, FORMAT)
         options["baseline_sha256"] = digest
@@ -284,7 +299,7 @@ def main(argv=None):
     zero = params["cls"].new_zeros(spec["patches"], spec["dim"])
     initial, ref = evaluate(spec, ops, validation, a, zero, 0)
     ref_hash = hashlib.sha256(ref.numpy().tobytes()).hexdigest()
-    if (a.lozo_baseline or a.lozo_sweep_from) and (control["reference_sha256"] != ref_hash
+    if rates is None and (control["reference_sha256"] != ref_hash
             or not math.isclose(control["initial_validation"]["loss"], initial["loss"], abs_tol=1e-8)
             or control["allow_gelu_out_of_range"] != report["allow_gelu_out_of_range"]):
         raise ValueError("starting validation or GeLU policy differs from LOZO control")
@@ -296,13 +311,16 @@ def main(argv=None):
     if not a.resume:
         root.mkdir(parents=True, mode=0o700)
         save_report(root, report)
-    if a.lozo_sweep_from:
+    if a.lozo_sigma_batch_from:
+        emit("sigma_batch_started", **initial, sigmas=lozo_sigma_batch.SIGMAS,
+             batches=lozo_sigma_batch.BATCHES, cosine_steps=a.cosine_steps, target=a.steps, baseline="D")
+    elif a.lozo_sweep_from:
         emit("sweep_started", **initial, ranks=lozo_sweep.RANKS, intervals=lozo_sweep.INTERVALS,
              cosine_steps=a.cosine_steps, target=a.steps, baseline="D")
     else:
         emit("initial_validation", **initial, trainable_parameters=report["trainable_parameters"],
              rates=lozo_lr.CASES if a.lozo_baseline else rates)
-    seeds = lozo_sweep.training_seeds(report) if a.lozo_sweep_from else a.seeds
+    seeds = sweep.training_seeds(report) if sweep else a.seeds
     for seed in seeds:
         subset = fixed_subset(data, a, seed)
         training = train_metrics(spec, ops, subset, zero)

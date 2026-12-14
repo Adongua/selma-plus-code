@@ -25,9 +25,9 @@ def new_run(opts, seed, rank, interval):
                 config=cfg, observations=[], status="running")
 
 
-def load_control(opts, hashes):
+def cosine_controls(opts, hashes, directory):
     """Import the recorded D observations, never its tuned weights as an initial model."""
-    root = Path(opts["lozo_sweep_from"]).resolve()
+    root = Path(directory).resolve()
     raw = (root / "report.json").read_bytes()
     source = json.loads(raw)
     if (source["format"] != lozo_lr.FORMAT or source["status"] != "completed"
@@ -58,34 +58,48 @@ def load_control(opts, hashes):
                 raise ValueError(f"incompatible D observation for seed {seed} step {step}")
             row["checkpoint"] = str(path)
         baseline.update(observations=rows, status="completed", source_case="D")
-        for rank in RANKS:
-            runs.append(baseline if rank == CONTROL[0] else new_run(opts, seed, rank, CONTROL[1]))
+        runs.append(baseline)
     return source, hashlib.sha256(raw).hexdigest(), runs
 
 
+def load_control(opts, hashes):
+    source, digest, controls = cosine_controls(opts, hashes, opts["lozo_sweep_from"])
+    runs = [baseline if rank == CONTROL[0] else new_run(opts, baseline["seed"], rank, CONTROL[1])
+            for baseline in controls for rank in RANKS]
+    return source, digest, runs
+
+
 def aggregate(report, rank, interval):
-    """Use the same step and the same ordered seeds, including for the borrowed control."""
-    opts = report["options"]
     runs = [r for r in report["runs"] if (r["config"]["rank"], r["config"]["interval"]) == (rank, interval)]
+    group = aggregate_runs(report["options"], runs)
+    if group is not None:
+        group.update(rank=rank, interval=interval)
+    return group
+
+
+def aggregate_runs(opts, runs):
+    """Use the same step and the same ordered seeds, including for the borrowed control."""
     if any(r["status"] != "completed" for r in runs) or [r["seed"] for r in runs] != opts["seeds"]:
         return None
     curve = []
     for rows in zip(*(r["observations"] for r in runs), strict=True):
         step = rows[0]["step"]
+        samples = rows[0]["cumulative"]["samples"]
         if any(row["step"] != step or row["queries"] != 2*step
+               or row["cumulative"]["samples"] != samples
                or row["validation"]["samples"] != opts["val_samples"] for row in rows):
             raise ValueError("unpaired LOZO evaluation")
         vals = [row["validation"] for row in rows]
         scores = [v["top1"] for v in vals]
         correct = sum(v["correct"] for v in vals)
-        curve.append(dict(step=step, queries=2*step, scores=scores, summed_correct=correct,
+        curve.append(dict(step=step, queries=2*step, samples=samples, scores=scores, summed_correct=correct,
                           top1=correct/(len(vals)*opts["val_samples"]),
                           std=statistics.stdev(scores) if len(scores) > 1 else None,
                           loss=statistics.mean(v["loss"] for v in vals)))
     if not curve or curve[-1]["step"] != opts["steps"]:
         raise ValueError("missing LOZO terminal observation")
     last = [r["observations"][-1] for r in runs]
-    return dict(rank=rank, interval=interval, curve=curve, final=curve[-1],
+    return dict(curve=curve, final=curve[-1],
                 gelu_calls=[row["range_audit"]["gelu_out_of_range_calls"] for row in last],
                 max_abs_c=max(row["cumulative"]["max_abs_c"] for row in last),
                 mean_abs_delta=statistics.mean(row["cumulative"]["abs_delta_sum"]/opts["steps"]

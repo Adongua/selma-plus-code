@@ -15,11 +15,21 @@ from fot_image.plaintext_ops import AccuracyPlainOps
 from training.model import fixture, forward
 from . import full_zo as zo
 from . import full_zo_study as study
-from . import lozo_lr, lozo_sweep
+from . import lozo_lr, lozo_sigma_batch, lozo_sweep
 from .data import CifarData
 
 
 class DirectionTests(unittest.TestCase):
+    def test_sigma_batch_budgets_and_ties(self):
+        options = dict(steps=4800, batch_size=4)
+        self.assertEqual([lozo_sigma_batch.matched_step(options, b) for b in lozo_sigma_batch.BATCHES],
+                         [4800, 2400, 1200, 600, 300])
+        groups = [dict(sigma=s, final=dict(summed_correct=count, loss=loss))
+                  for s, count, loss in [(0.0005, 8, .2), (.002, 9, .3), (.001, 9, .3)]]
+        self.assertEqual(lozo_sigma_batch.select(groups, "final", "sigma"), .001)
+        groups[1]["final"]["loss"] = .25
+        self.assertEqual(lozo_sigma_batch.select(groups, "final", "sigma"), .002)
+
     def test_sweep_interval_boundaries_and_tie_breaks(self):
         for interval in lozo_sweep.INTERVALS:
             sampler = zo.Directions("lozo", 7, 4, interval)
@@ -381,3 +391,76 @@ class PanelTests(unittest.TestCase):
         self.assertIsNone(report["summary"]["selected_rank"])
         self.assertEqual(report["summary"]["intervals"], [])
         self.assertEqual(len(report["runs"]), 5)
+
+    def sigma_batch_args(self):
+        # Distinct pixel IDs, with one short tail batch per party at every tested batch size.
+        images = np.repeat(self.archive["train"][0][:1], 200, axis=0)
+        images[:, 0, 0, 0] = np.arange(200)
+        self.archive["train"] = (images, np.arange(200) % 3)
+        for i in range(3):
+            self.data[f"party-{i}"] = CifarData(self.archive, "train", range(65*i, 65*(i+1)), 4)
+        self.data["val"] = CifarData(self.archive, "train", range(195, 200), 4)
+        common = ["--step-interval", "100", "--batch-size", "4", "--eval-every-steps", "12"]
+        flags = self.lr_control(*common, "--steps", "50")
+        self.exercise("lr", *flags, "--decay-after", "12")
+        return [*common, "--methods", "lozo", "--steps", "48", "--cosine-steps", "50",
+                "--lozo-sigma-batch-from", str(self.root / "lr")]
+
+    def test_sigma_batch_actual_samples_and_replay(self):
+        flags = self.sigma_batch_args()
+        source = self.root / "lr/report.json"
+        original = source.read_bytes()
+        seen = {}
+        current = None
+
+        def trace(*args):
+            nonlocal current
+            x, sampler, step, sigma = args[2], args[5], args[6], args[7]
+            if step == 1:
+                current = (sigma, len(x))
+                seen[current] = []
+            self.assertEqual((sampler.rank, sampler.interval), (4, 100))
+            seen[current].extend(x[:, 0, 0, 0].tolist())
+            return zo.update(*args)
+
+        with patch.object(study, "update", side_effect=trace), patch.object(zo, "forward", wraps=forward) as calls:
+            direct = self.exercise("sigma", *flags)
+        self.assertEqual(calls.call_count, 6*48*2)
+        self.assertEqual(original, source.read_bytes())
+        groups = direct["summary"]
+        sigma = groups["selected_sigma"]
+        self.assertEqual(set(seen), {(.0005, 4), (.002, 4)} | {(sigma, b) for b in (8, 16, 32, 64)})
+        reference = sorted(seen[.0005, 4])
+        self.assertEqual(len(set(reference)), 192)
+        for ids in seen.values():
+            self.assertEqual(sorted(ids[:192]), reference)
+        batches = groups["batches"]
+        self.assertEqual([g["matched"]["step"] for g in batches], [48, 24, 12, 6, 3])
+        self.assertEqual([g["matched"]["samples"] for g in batches], [192]*5)
+        self.assertEqual(batches[-1]["final"]["samples"], 8*195)
+        self.assertIn(groups["best_batch_samples"], lozo_sigma_batch.BATCHES)
+        self.assertIn(groups["best_batch_steps"], lozo_sigma_batch.BATCHES)
+
+        def interrupt(*args):
+            # At bs=32 steps 7-9 consume the single-image tails. Last checkpoint is step 6.
+            if len(args[2]) == 32 and args[6] == 10:
+                raise KeyboardInterrupt()
+            return zo.update(*args)
+
+        with patch.object(study, "update", side_effect=interrupt), self.assertRaises(KeyboardInterrupt):
+            self.exercise("restart", *flags)
+        with patch.object(study, "update", wraps=zo.update) as calls:
+            resumed = self.exercise("restart", *flags, "--resume")
+        self.assertEqual(calls.call_count, 48-6+48)
+        self.assertEqual(groups, resumed["summary"])
+        self.assertEqual(len(resumed["runs"]), 7)
+
+    def test_failed_sigma_does_not_select_or_start_batches(self):
+        flags = self.sigma_batch_args()
+        with patch.object(study, "update", side_effect=ArithmeticError("range")), self.assertRaises(SystemExit):
+            self.exercise("sigma", *flags)
+        report = json.loads((self.root / "sigma/report.json").read_text())
+        self.assertEqual(report["status"], "range_failure")
+        self.assertEqual(len(report["runs"]), 3)
+        self.assertIsNone(report["summary"]["selected_sigma"])
+        self.assertFalse(report["summary"]["batches"])
