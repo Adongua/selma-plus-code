@@ -11,7 +11,7 @@ import torch.nn.functional as F
 from fot_image.plaintext_ops import AccuracyPlainOps
 from hattention.student_checkpoint import file_sha256
 from training.model import forward
-from . import lozo_lr
+from . import lozo_lr, lozo_sweep
 from .common import install_head, load_data, load_head, source_model
 from .data import CifarData, balanced_subset
 from .full_zo import Directions, METHODS, update
@@ -30,6 +30,8 @@ def arguments(argv):
     rates.add_argument("--lrs", type=float, nargs="+")
     rates.add_argument("--select-from", help="screen directory for fixed-endpoint LR selection")
     rates.add_argument("--lozo-baseline", help="completed fixed 1e-6 LOZO control directory")
+    rates.add_argument("--lozo-sweep-from", help="completed learning-rate panel with cosine D control")
+    p.add_argument("--cosine-steps", type=int, help="original cosine horizon for the LOZO sweep")
     p.add_argument("--decay-after", type=int, help="last fixed step of the delayed cosine arm")
     p.add_argument("--device", choices=("cpu", "cuda"), default="cuda")
     p.add_argument("--steps", type=int, default=1200)
@@ -61,6 +63,12 @@ def arguments(argv):
             p.error("use --methods lozo with --decay-after at an intermediate evaluation step")
     elif a.decay_after is not None:
         p.error("--decay-after requires --lozo-baseline")
+    if a.lozo_sweep_from:
+        if (a.methods != ["lozo"] or (a.lozo_rank, a.step_interval) != lozo_sweep.CONTROL
+                or not a.cosine_steps or a.steps >= a.cosine_steps or a.steps % a.eval_every_steps):
+            p.error("LOZO sweep requires --methods lozo, r4/v100, and an evaluation step before --cosine-steps")
+    elif a.cosine_steps is not None:
+        p.error("--cosine-steps requires --lozo-sweep-from")
     if a.device == "cuda" and not torch.cuda.is_available():
         p.error("CUDA unavailable")
     return a
@@ -169,11 +177,12 @@ def train_arm(a, report, run, spec, params, data, validation, ref, subset, zero)
     completed, stats = restore(root, report, run, ops)
     max_abs_lr_c = run["observations"][-1]["max_abs_lr_c"] if completed else 0.
     seed, method, lr = run["seed"], run["method"], run["lr"]
-    sampler = Directions(method, seed, run["config"]["rank"] or 1, a.step_interval)
+    sampler = Directions(method, seed, run["config"]["rank"] or 1, run["config"]["interval"])
     batches = training_stream(data, a, seed, completed)
     tag = dict(seed=seed, method=method, lr=lr)
     if "case" in run:
-        tag.update(case=run["case"], schedule=run["config"]["schedule"])
+        tag.update(case=run["case"], schedule=run["config"]["schedule"],
+                   rank=sampler.rank, interval=sampler.interval)
     emit("arm_started", **tag, completed=completed, target=a.steps)
     for step in range(completed+1, a.steps+1):
         run["attempted_step"] = step
@@ -210,7 +219,7 @@ def train_arm(a, report, run, spec, params, data, validation, ref, subset, zero)
 
 
 def seed_runs(a, report, seed):
-    if a.lozo_baseline:
+    if a.lozo_baseline or a.lozo_sweep_from:
         yield from (r for r in report["runs"] if r["seed"] == seed)
         return
     ranks = {"mezo": None, "lozo": a.lozo_rank, "subspace-mezo": a.subspace_rank}
@@ -244,7 +253,14 @@ def main(argv=None):
     hashes["archive"] = archive["archive_sha256"]
     hashes["validation_ids"] = hashlib.sha256(json.dumps(ids).encode()).hexdigest()
     options = {k: v for k, v in vars(a).items() if k not in ("resume", "log_every")}
-    if a.lozo_baseline:
+    if not a.lozo_sweep_from:
+        options.pop("lozo_sweep_from")
+        options.pop("cosine_steps")
+    if a.lozo_sweep_from:
+        control, digest, runs = lozo_sweep.load_control(options, hashes)
+        options["sweep_source_sha256"] = digest
+        fmt, rates = lozo_sweep.FORMAT, None
+    elif a.lozo_baseline:
         control, digest, runs = lozo_lr.load_control(a, hashes, FORMAT)
         options["baseline_sha256"] = digest
         fmt, rates = lozo_lr.FORMAT, None
@@ -268,7 +284,7 @@ def main(argv=None):
     zero = params["cls"].new_zeros(spec["patches"], spec["dim"])
     initial, ref = evaluate(spec, ops, validation, a, zero, 0)
     ref_hash = hashlib.sha256(ref.numpy().tobytes()).hexdigest()
-    if a.lozo_baseline and (control["reference_sha256"] != ref_hash
+    if (a.lozo_baseline or a.lozo_sweep_from) and (control["reference_sha256"] != ref_hash
             or not math.isclose(control["initial_validation"]["loss"], initial["loss"], abs_tol=1e-8)
             or control["allow_gelu_out_of_range"] != report["allow_gelu_out_of_range"]):
         raise ValueError("starting validation or GeLU policy differs from LOZO control")
@@ -280,9 +296,14 @@ def main(argv=None):
     if not a.resume:
         root.mkdir(parents=True, mode=0o700)
         save_report(root, report)
-    emit("initial_validation", **initial, trainable_parameters=report["trainable_parameters"],
-         rates=lozo_lr.CASES if a.lozo_baseline else rates)
-    for seed in a.seeds:
+    if a.lozo_sweep_from:
+        emit("sweep_started", **initial, ranks=lozo_sweep.RANKS, intervals=lozo_sweep.INTERVALS,
+             cosine_steps=a.cosine_steps, target=a.steps, baseline="D")
+    else:
+        emit("initial_validation", **initial, trainable_parameters=report["trainable_parameters"],
+             rates=lozo_lr.CASES if a.lozo_baseline else rates)
+    seeds = lozo_sweep.training_seeds(report) if a.lozo_sweep_from else a.seeds
+    for seed in seeds:
         subset = fixed_subset(data, a, seed)
         training = train_metrics(spec, ops, subset, zero)
         report["initial_training_subset"][str(seed)] = training

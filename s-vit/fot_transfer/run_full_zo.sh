@@ -25,10 +25,15 @@ case "$stage" in
             --batch-size 4 --sigma 0.001 --lozo-rank 4 --step-interval 100
             --lozo-baseline "${LOZO_BASELINE:-$work/lozo-epoch1-v1/screen}"
             --decay-after 4800) ;;
+  lozo-sweep)
+    config=(--methods lozo --seeds 20261108 20261109 20261110
+            --steps 4800 --cosine-steps 10002 --eval-every-steps 1200 --log-every 100
+            --batch-size 4 --sigma 0.001 --lozo-rank 4 --step-interval 100
+            --lozo-sweep-from "${LOZO_LR_DIR:-$work/lozo-lr-v1/lozo-lr}") ;;
   status)
     exec python -m fot_transfer.full_zo_report "$root/${1:-screen}" ;;
   *)
-    echo "usage: bash run_full_zo.sh {smoke|screen|confirm|lozo-lr|status [stage]} [flags]" >&2
+    echo "usage: bash run_full_zo.sh {smoke|screen|confirm|lozo-lr|lozo-sweep|status [stage]} [flags]" >&2
     exit 2 ;;
 esac
 exec python -u -m fot_transfer.full_zo_study \

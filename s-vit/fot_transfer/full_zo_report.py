@@ -5,9 +5,10 @@ import statistics
 from pathlib import Path
 
 if __package__:
-    from . import lozo_lr
+    from . import lozo_lr, lozo_sweep
 else:  # Allow inspecting a report directly with python path/to/full_zo_report.py.
     import lozo_lr
+    import lozo_sweep
 
 
 FORMAT = "cifar10_full_zo_sgd_v1"
@@ -15,6 +16,8 @@ FORMAT = "cifar10_full_zo_sgd_v1"
 
 def summary(report):
     """Report only completed, seed-matched final steps. Keep failures visible."""
+    if report["format"] == lozo_sweep.FORMAT:
+        return lozo_sweep.summary(report)
     if report["format"] == lozo_lr.FORMAT:
         return lozo_lr.summary(report)
     initial = report["initial_validation"]
@@ -36,6 +39,8 @@ def summary(report):
 
 
 def show(report):
+    if report["format"] == lozo_sweep.FORMAT:
+        return lozo_sweep.show(report)
     if report["format"] == lozo_lr.FORMAT:
         return lozo_lr.show(report)
     if report["format"] != FORMAT:

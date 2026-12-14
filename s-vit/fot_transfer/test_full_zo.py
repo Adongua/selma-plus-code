@@ -15,11 +15,27 @@ from fot_image.plaintext_ops import AccuracyPlainOps
 from training.model import fixture, forward
 from . import full_zo as zo
 from . import full_zo_study as study
-from . import lozo_lr
+from . import lozo_lr, lozo_sweep
 from .data import CifarData
 
 
 class DirectionTests(unittest.TestCase):
+    def test_sweep_interval_boundaries_and_tie_breaks(self):
+        for interval in lozo_sweep.INTERVALS:
+            sampler = zo.Directions("lozo", 7, 4, interval)
+            for step, refresh in ((1, 1), (interval-1, 1), (interval, interval),
+                                  (interval+1, interval), (2*interval, 2*interval)):
+                sampler.sample(self.params, step)
+                self.assertEqual(sampler.refresh, refresh)
+
+        def group(correct, ce, rank, interval):
+            return dict(final=dict(summed_correct=correct, loss=ce), rank=rank, interval=interval)
+
+        groups = [group(11, .7, 1, 100), group(12, .9, 1, 100),
+                  group(12, .8, 4, 100), group(12, .8, 2, 100)]
+        self.assertEqual(lozo_sweep.winner(groups)["rank"], 2)
+        self.assertEqual(lozo_sweep.winner([groups[-1], group(12, .8, 2, 500)])["interval"], 500)
+
     def test_cosine_at_production_boundaries(self):
         cfg = dict(lr=1e-6, steps=10002, schedule="cosine", decay_after=0)
         self.assertEqual(lozo_lr.step_lr(cfg, 1), 1e-6)
@@ -279,3 +295,89 @@ class PanelTests(unittest.TestCase):
         with patch.object(study, "update") as calls, self.assertRaisesRegex(ValueError, "checksum"):
             self.exercise("bad-hash", *flags)
         calls.assert_not_called()
+
+    def sweep_args(self, *extra):
+        # The six-channel, five-token fixture can hit the RSA denominator guard
+        # under rank-16 noise. Keep its numerical guard active at a smaller sigma.
+        common = ["--step-interval", "100", "--steps", "12", "--sigma", "0.0001", *extra]
+        self.exercise("lr", *self.lr_control(*common))
+        return [*common, "--methods", "lozo", "--lozo-sweep-from", str(self.root / "lr"),
+                "--cosine-steps", "12", "--steps", "10"]
+
+    def test_sweep_real_rank_interval_horizon_and_queries(self):
+        flags = self.sweep_args("--seeds", "7", "8")
+        path = self.root / "lr/report.json"
+        source = path.read_bytes()
+        samples = {}
+
+        def trace(*args):
+            sampler, step, _, lr = args[-4:]
+            out = zo.update(*args)
+            key = (sampler.seed, sampler.rank, sampler.interval)
+            samples.setdefault(key, []).append((step, lr, sampler.refresh))
+            return out
+
+        with patch.object(study, "update", side_effect=trace), patch.object(zo, "forward", wraps=forward) as calls:
+            report = self.exercise("sweep", *flags)
+        self.assertEqual(path.read_bytes(), source)
+        self.assertEqual(calls.call_count, 2*8*10*2)
+        self.assertEqual(len(list((self.root / "sweep").rglob("*.pt"))), 2*8*5)
+        groups = report["summary"]
+        self.assertEqual([g["rank"] for g in groups["ranks"]], list(lozo_sweep.RANKS))
+        self.assertEqual([g["interval"] for g in groups["intervals"]], list(lozo_sweep.INTERVALS))
+        rank = groups["selected_rank"]
+        self.assertEqual(groups["intervals"][2]["final"], lozo_sweep.winner(groups["ranks"])["final"])
+        for seed in (7, 8):
+            self.assertNotIn((seed, 4, 100), samples)
+            for v in (10, 50, 200, 500):
+                trace_rows = samples[seed, rank, v]
+                self.assertEqual([r[2] for r in trace_rows], [1]*9 + [10 if v == 10 else 1])
+                self.assertAlmostEqual(trace_rows[-1][1], 1.4644660940672627e-7, places=18)
+        self.assertEqual(len(samples), 16)
+        for g in groups["ranks"] + groups["intervals"]:
+            self.assertEqual(g["final"]["queries"], 20)
+            self.assertEqual(len(g["paired_pp"]), 2)
+
+    def test_sweep_restarts_in_second_stage_and_checks_source(self):
+        flags = self.sweep_args()
+        direct = self.exercise("direct", *flags)
+
+        def interrupt(*args):
+            if args[5].interval == 10 and args[6] == 5:
+                raise KeyboardInterrupt()
+            return zo.update(*args)
+
+        with patch.object(study, "update", side_effect=interrupt), self.assertRaises(KeyboardInterrupt):
+            self.exercise("restart", *flags)
+        with patch.object(study, "update", wraps=zo.update) as calls:
+            resumed = self.exercise("restart", *flags, "--resume")
+        self.assertEqual(calls.call_count, 4*10-4)
+        self.assertEqual(direct["summary"], resumed["summary"])
+        self.assertEqual(len(resumed["runs"]), 9)
+        with self.assertRaisesRegex(ValueError, "horizon"):
+            self.exercise("bad-horizon", *flags, "--cosine-steps", "13")
+        path = self.root / "lr/report.json"
+        source = json.loads(path.read_text())
+        path.write_text(json.dumps(source) + " ")
+        with self.assertRaisesRegex(ValueError, "identical settings"):
+            self.exercise("restart", *flags, "--resume")
+        next(r for r in source["runs"] if r["case"] == "D")["observations"][0]["step_lr"] = 1.
+        path.write_text(json.dumps(source))
+        with self.assertRaisesRegex(ValueError, "incompatible D"):
+            self.exercise("bad-source", *flags)
+
+    def test_sweep_excludes_incomplete_rank_and_stops_before_selection(self):
+        flags = self.sweep_args()
+
+        def fail_rank(*args):
+            if args[5].rank == 2:
+                raise ArithmeticError("range")
+            return zo.update(*args)
+
+        with patch.object(study, "update", side_effect=fail_rank), self.assertRaises(SystemExit):
+            self.exercise("failure", *flags)
+        report = json.loads((self.root / "failure/report.json").read_text())
+        self.assertEqual(report["status"], "range_failure")
+        self.assertIsNone(report["summary"]["selected_rank"])
+        self.assertEqual(report["summary"]["intervals"], [])
+        self.assertEqual(len(report["runs"]), 5)
