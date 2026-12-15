@@ -159,6 +159,59 @@ FULL_ZO_OUT="$HOME/home/tmp/lozo-sigma-batch-v1" \
 
 结果写入 `$FULL_ZO_OUT/lozo-sigma-batch/report.json`。查看 `summary.selected_sigma`、`summary.best_batch_steps` 和 `summary.best_batch_samples`。批大小对照的配对差均相对同一 σ 的批大小 4。每组的 `final` 与 `matched` 分别给出等步数及等样本量结果。表中的 GeLU 越界调用为训练与评估的累计值。此实验使用明文计算，MPC 下的数值范围、运行时间和通信量需要单独验证。
 
+## 扩大 LOZO 扰动范围，再比较训练长度
+
+两个阶段都固定 BS=4、秩 4、投影刷新间隔 100、初始学习率 1e-6，使用种子 20261108、20261109、20261110。每步在同一个小批次上做正负两次前向，用 LOZO 更新骨干和分类头。每 1,200 步保存模型并评估固定训练子集 256 张和完整验证集 5,000 张。两个阶段分开启动，全程不读取官方测试集。
+
+### 1. 比较更大的 σ
+
+上轮 σ=0.002 位于搜索范围上界。取该组原有的三条 4,800 步轨迹作为对照，新增 σ=0.003、0.005、0.008、0.010。每组从原始学生和校准分类头开始，使用 10,002 步余弦周期，在第 4,800 步停止。每个种子处理 19,200 张图片，每次训练查询对应一个批次前向。四个新设置共 12 次训练、115,200 次训练查询、48 个新快照，约 1.05 GB。
+
+```bash
+cd "$HOME/home/selma-plus-code"
+conda activate selma-plus
+git pull --ff-only origin main
+export FULL_ZO_OUT="$HOME/home/tmp/lozo-sigma-wide-v1"
+export LOZO_SIGMA_BATCH_DIR="$HOME/home/tmp/lozo-sigma-batch-v1/lozo-sigma-batch"
+CUDA_VISIBLE_DEVICES=0 bash s-vit/fot_transfer/run_full_zo.sh lozo-sigma-wide
+```
+
+按 σ 从小到大运行，先跑完同一 σ 的三个种子。按第 4,800 步三个种子的验证正确数之和选择 σ，打平时依次优先平均 CE 更低、σ 更小的配置。结果保存在 `$FULL_ZO_OUT/lozo-sigma-wide/report.json` 的 `summary.selected_sigma`。每个候选的 `summary.groups` 条目含验证曲线、逐种子配对差和数值统计。平均 |Δ| 取各步正负扰动损失差绝对值的平均。最大 |c| 和最大 |lr·c| 分别反映估计系数和乘方向前的更新尺度。|c|>8 的计数沿用旧提示实验的参考阈值，不触发剪裁。GeLU 审计包含训练和评估，实际 MPC 范围仍需另测。
+
+### 2. 使用选中 σ 比较训练长度
+
+保留上轮和本轮的报告及快照。训练脚本核对输入哈希、初始验证、种子、学习率轨迹和接续快照的 SHA-256。每轮步数按三方各自保留尾批计算，合计 10,002 步。每个完整轮末另存一次快照并验证。
+
+| 训练终点 | 余弦周期 | 每个种子累计训练查询 | 起点 |
+|---|---:|---:|---|
+| 4,800 步 | 10,002 | 9,600 | 复用选中 σ 的短训练结果 |
+| 1 轮，10,002 步 | 10,002 | 20,004 | 从选中 σ 的第 4,800 步快照接续 |
+| 2 轮，20,004 步 | 20,004 | 40,008 | 原始学生和校准分类头 |
+| 3 轮，30,006 步 | 30,006 | 60,012 | 原始学生和校准分类头 |
+
+第 1 轮与短训练共用相同的学习率轨迹。2 轮和 3 轮的学习率周期各自覆盖整个训练，因此重新开始。两者和 1 轮的差异同时包含了训练长度及学习率调度的影响。三个长配置共新增 9 次训练、331,272 次训练查询和 153 个快照，约 3.35 GB。表中查询量计入复用的前缀，全部查询统计均排除评估。
+
+```bash
+cd "$HOME/home/selma-plus-code"
+conda activate selma-plus
+export FULL_ZO_OUT="$HOME/home/tmp/lozo-sigma-wide-v1"
+CUDA_VISIBLE_DEVICES=0 bash s-vit/fot_transfer/run_full_zo.sh lozo-length
+```
+
+默认从同一输出根目录下的 `lozo-sigma-wide` 读取结果。若分开存放，可用 `LOZO_WIDE_DIR` 指向含 `report.json` 的扰动实验目录。长训练报告位于 `$FULL_ZO_OUT/lozo-length/report.json`。按四个预设终点的平均验证 Top-1 选择，打平时优先平均 CE 较低、步数较少者，写入 `summary.selected_target_step`。中途评估用于观察收敛趋势。
+
+### 查看进度与恢复
+
+在仓库根目录和 `selma-plus` 环境中执行对应的状态命令。
+
+```bash
+export FULL_ZO_OUT="$HOME/home/tmp/lozo-sigma-wide-v1"
+bash s-vit/fot_transfer/run_full_zo.sh status lozo-sigma-wide
+bash s-vit/fot_transfer/run_full_zo.sh status lozo-length
+```
+
+同一参数组的种子齐全后显示配对结果，阶段结束后显示选择结果。进程中断时，在原训练命令末尾加 `--resume`，程序会从已保存的最近评估点恢复。若发生数值错误，报告标记 `range_failure` 并列出失败配置，整组从选择中排除，其他配置继续执行。此时先检查错误记录，确认剩余候选可用后再启动下一阶段。
+
 ## 测试
 
 ```bash

@@ -11,7 +11,7 @@ import torch.nn.functional as F
 from fot_image.plaintext_ops import AccuracyPlainOps
 from hattention.student_checkpoint import file_sha256
 from training.model import forward
-from . import lozo_lr, lozo_sigma_batch, lozo_sweep
+from . import lozo_followup, lozo_lr, lozo_sigma_batch, lozo_sweep
 from .common import install_head, load_data, load_head, source_model
 from .data import CifarData, balanced_subset
 from .full_zo import Directions, METHODS, update
@@ -32,6 +32,8 @@ def arguments(argv):
     rates.add_argument("--lozo-baseline", help="completed fixed 1e-6 LOZO control directory")
     rates.add_argument("--lozo-sweep-from", help="completed learning-rate panel with cosine D control")
     rates.add_argument("--lozo-sigma-batch-from", help="LOZO LR panel with D control for sigma and batch size")
+    rates.add_argument("--lozo-sigma-wide-from", help="sigma/batch panel with the 0.002, BS=4 reference")
+    rates.add_argument("--lozo-length-from", help="finished wide sigma study for 1, 2 and 3 epoch schedules")
     p.add_argument("--cosine-steps", type=int, help="original cosine horizon for the LOZO sweep")
     p.add_argument("--decay-after", type=int, help="last fixed step of the delayed cosine arm")
     p.add_argument("--device", choices=("cpu", "cuda"), default="cuda")
@@ -42,13 +44,17 @@ def arguments(argv):
     p.add_argument("--train-eval-samples", type=int, default=256)
     p.add_argument("--eval-every-steps", type=int, default=600)
     p.add_argument("--log-every", type=int, default=50)
-    p.add_argument("--sigma", type=float, default=.001)
+    p.add_argument("--sigma", type=float)
     p.add_argument("--lozo-rank", type=int, default=4)
     p.add_argument("--subspace-rank", type=int, default=64)
     p.add_argument("--step-interval", type=int, default=100)
     p.add_argument("--threads", type=int, default=1)
     p.add_argument("--resume", action="store_true")
     a = p.parse_args(argv)
+    if a.lozo_length_from and a.sigma is not None:
+        p.error("the LOZO length study selects sigma from its source report")
+    if a.sigma is None:
+        a.sigma = lozo_followup.SIGMAS[0] if a.lozo_sigma_wide_from else .001
     if min(a.steps, a.batch_size, a.eval_batch_size, a.val_samples, a.eval_every_steps,
            a.log_every, a.lozo_rank, a.subspace_rank, a.step_interval, a.threads) < 1:
         p.error("counts must be positive")
@@ -64,12 +70,19 @@ def arguments(argv):
             p.error("use --methods lozo with --decay-after at an intermediate evaluation step")
     elif a.decay_after is not None:
         p.error("--decay-after requires --lozo-baseline")
-    if a.lozo_sweep_from or a.lozo_sigma_batch_from:
-        if (a.methods != ["lozo"] or (a.lozo_rank, a.step_interval) != lozo_sweep.CONTROL
-                or not a.cosine_steps or a.steps >= a.cosine_steps or a.steps % a.eval_every_steps):
-            p.error("LOZO sweep requires --methods lozo, r4/v100, and an evaluation step before --cosine-steps")
-        if a.lozo_sigma_batch_from and (a.sigma, a.batch_size) != lozo_sigma_batch.CONTROL:
-            p.error("sigma/batch control requires sigma=0.001 and batch size 4")
+    short = a.lozo_sweep_from or a.lozo_sigma_batch_from or a.lozo_sigma_wide_from
+    if short or a.lozo_length_from:
+        if a.methods != ["lozo"] or (a.lozo_rank, a.step_interval) != lozo_sweep.CONTROL:
+            p.error("LOZO comparisons require --methods lozo and r4/v100")
+        if not a.lozo_sweep_from and a.batch_size != 4:
+            p.error("LOZO sigma and length comparisons require batch size 4")
+    if short:
+        if not a.cosine_steps or a.steps >= a.cosine_steps or a.steps % a.eval_every_steps:
+            p.error("LOZO sweep requires an evaluation step before --cosine-steps")
+        if a.lozo_sigma_batch_from and a.sigma != lozo_sigma_batch.CONTROL[0]:
+            p.error("sigma/batch control requires sigma=0.001")
+        if a.lozo_sigma_wide_from and a.sigma != lozo_followup.SIGMAS[0]:
+            p.error("wide sigma control requires sigma=0.002")
     elif a.cosine_steps is not None:
         p.error("--cosine-steps requires a LOZO sweep")
     if a.device == "cuda" and not torch.cuda.is_available():
@@ -190,8 +203,10 @@ def train_arm(a, report, run, spec, params, data, validation, ref, subset, zero)
     if "case" in run:
         tag.update(case=run["case"], schedule=run["config"]["schedule"],
                    rank=sampler.rank, interval=sampler.interval)
-    emit("arm_started", **tag, completed=completed, target=a.steps)
-    for step in range(completed+1, a.steps+1):
+    target = run.get("target_step", a.steps)
+    epoch_steps = report["options"].get("epoch_steps")
+    emit("arm_started", **tag, completed=completed, target=target)
+    for step in range(completed+1, target+1):
         run["attempted_step"] = step
         epoch, owner, x, y = next(batches)
         step_lr = lozo_lr.step_lr(run["config"], step)
@@ -203,13 +218,14 @@ def train_arm(a, report, run, spec, params, data, validation, ref, subset, zero)
         stats["max_abs_c"] = max(stats["max_abs_c"], abs(c))
         stats["abs_c_above_8"] += int(abs(c) > 8)
         stats["abs_delta_sum"] += abs(plus-minus)
-        if step % a.log_every == 0 or step == a.steps:
+        if step % a.log_every == 0 or step == target:
             save_report(root, report)
             emit("training_progress", **tag, step=step, step_lr=step_lr, owner=owner, queries=2*step,
                  samples=stats["samples"],
                  mean_perturbed_ce=stats["perturbed_ce_sum"]/stats["samples"],
                  max_abs_c=stats["max_abs_c"])
-        if step % a.eval_every_steps and step != a.steps and step != run.get("sample_step"):
+        epoch_end = epoch_steps and step % epoch_steps == 0
+        if step % a.eval_every_steps and step != target and step != run.get("sample_step") and not epoch_end:
             continue
         train = train_metrics(spec, ops, subset, zero)
         val, _ = evaluate(spec, ops, validation, a, zero, step, ref)
@@ -219,7 +235,7 @@ def train_arm(a, report, run, spec, params, data, validation, ref, subset, zero)
                    parameter_delta_l2=delta_norms(ops.params, params))
         checkpoint(root, report, run, row, ops.params)
         run["observations"].append(row)
-        if step == a.steps:
+        if step == target:
             run["status"] = "completed"
         save_report(root, report)
         emit("step_evaluation", **tag, step=step, step_lr=step_lr, queries=2*step,
@@ -244,6 +260,19 @@ def seed_runs(a, report, seed):
             yield run
 
 
+def training_groups(a, report, sweep):
+    if report["format"] in (lozo_followup.WIDE, lozo_followup.LENGTH):
+        # Make all paired scores available for one setting before the next, longer run.
+        for case in dict.fromkeys(r["case"] for r in report["runs"]):
+            for run in report["runs"]:
+                if run["case"] == case and run["status"] == "running":
+                    yield run["seed"], (run,)
+        return
+    seeds = sweep.training_seeds(report) if sweep else a.seeds
+    for seed in seeds:
+        yield seed, seed_runs(a, report, seed)
+
+
 @torch.no_grad()
 def main(argv=None):
     a = arguments(argv)
@@ -262,14 +291,22 @@ def main(argv=None):
     hashes["archive"] = archive["archive_sha256"]
     hashes["validation_ids"] = hashlib.sha256(json.dumps(ids).encode()).hexdigest()
     options = {k: v for k, v in vars(a).items() if k not in ("resume", "log_every")}
-    if not a.lozo_sigma_batch_from:
-        options.pop("lozo_sigma_batch_from")
-    if not a.lozo_sweep_from:
-        options.pop("lozo_sweep_from")
-    if not (a.lozo_sweep_from or a.lozo_sigma_batch_from):
+    for key in ("lozo_sigma_batch_from", "lozo_sweep_from", "lozo_sigma_wide_from", "lozo_length_from"):
+        if not options[key]:
+            options.pop(key)
+    if not a.cosine_steps:
         options.pop("cosine_steps")
     sweep = lozo_sigma_batch if a.lozo_sigma_batch_from else lozo_sweep if a.lozo_sweep_from else None
-    if sweep:
+    if a.lozo_sigma_wide_from:
+        control, digest, runs = lozo_followup.wide_runs(options, hashes)
+        options["sweep_source_sha256"] = digest
+        fmt, rates = lozo_followup.WIDE, None
+    elif a.lozo_length_from:
+        epoch_steps = sum(math.ceil(len(data[f"party-{i}"])/a.batch_size) for i in range(3))
+        control, digest, runs = lozo_followup.length_runs(options, hashes, epoch_steps)
+        options["sweep_source_sha256"] = digest
+        fmt, rates = lozo_followup.LENGTH, None
+    elif sweep:
         if a.lozo_sigma_batch_from and a.steps*a.batch_size > 3*min(len(data[f"party-{i}"]) for i in range(3)):
             raise ValueError("equal-sample baseline must fit within each party's first epoch")
         control, digest, runs = sweep.load_control(options, hashes)
@@ -311,7 +348,13 @@ def main(argv=None):
     if not a.resume:
         root.mkdir(parents=True, mode=0o700)
         save_report(root, report)
-    if a.lozo_sigma_batch_from:
+    if a.lozo_sigma_wide_from:
+        emit("sigma_wide_started", **initial, sigmas=lozo_followup.SIGMAS, cosine_steps=a.cosine_steps,
+             target=a.steps, baseline=a.sigma)
+    elif a.lozo_length_from:
+        emit("length_started", **initial, sigma=options["sigma"], epoch_steps=options["epoch_steps"],
+             epochs=lozo_followup.EPOCHS, prefix_steps=options["prefix_steps"])
+    elif a.lozo_sigma_batch_from:
         emit("sigma_batch_started", **initial, sigmas=lozo_sigma_batch.SIGMAS,
              batches=lozo_sigma_batch.BATCHES, cosine_steps=a.cosine_steps, target=a.steps, baseline="D")
     elif a.lozo_sweep_from:
@@ -320,13 +363,13 @@ def main(argv=None):
     else:
         emit("initial_validation", **initial, trainable_parameters=report["trainable_parameters"],
              rates=lozo_lr.CASES if a.lozo_baseline else rates)
-    seeds = sweep.training_seeds(report) if sweep else a.seeds
-    for seed in seeds:
+    for seed, group in training_groups(a, report, sweep):
         subset = fixed_subset(data, a, seed)
-        training = train_metrics(spec, ops, subset, zero)
-        report["initial_training_subset"][str(seed)] = training
-        emit("initial_training_subset", seed=seed, metrics=training)
-        for run in seed_runs(a, report, seed):
+        if str(seed) not in report["initial_training_subset"]:
+            training = train_metrics(spec, ops, subset, zero)
+            report["initial_training_subset"][str(seed)] = training
+            emit("initial_training_subset", seed=seed, metrics=training)
+        for run in group:
             if run["status"] != "running":
                 continue
             save_report(root, report)

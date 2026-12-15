@@ -5,6 +5,7 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import numpy as np
@@ -15,7 +16,7 @@ from fot_image.plaintext_ops import AccuracyPlainOps
 from training.model import fixture, forward
 from . import full_zo as zo
 from . import full_zo_study as study
-from . import lozo_lr, lozo_sigma_batch, lozo_sweep
+from . import lozo_followup, lozo_lr, lozo_sigma_batch, lozo_sweep
 from .data import CifarData
 
 
@@ -464,3 +465,107 @@ class PanelTests(unittest.TestCase):
         self.assertEqual(len(report["runs"]), 3)
         self.assertIsNone(report["summary"]["selected_sigma"])
         self.assertFalse(report["summary"]["batches"])
+
+    def followup_args(self):
+        # Nine examples per party with bs=4 give nine steps per epoch, including three tails.
+        images = np.repeat(self.archive["train"][0][:1], 32, axis=0)
+        images[:, 0, 0, 0] = np.arange(32)
+        self.archive["train"] = (images, np.arange(32) % 3)
+        for i in range(3):
+            self.data[f"party-{i}"] = CifarData(self.archive, "train", range(9*i, 9*(i+1)), 4)
+        self.data["val"] = CifarData(self.archive, "train", range(27, 32), 4)
+        common = ["--step-interval", "100", "--batch-size", "4", "--seeds", "7", "8"]
+        self.exercise("lr", *self.lr_control(*common, "--steps", "9"))
+        short = [*common, "--steps", "4", "--cosine-steps", "9", "--methods", "lozo"]
+        self.exercise("batch", *short, "--lozo-sigma-batch-from", str(self.root / "lr"))
+        return ([*short, "--lozo-sigma-wide-from", str(self.root / "batch")],
+                [*common, "--methods", "lozo", "--steps", "27", "--lozo-length-from", str(self.root / "wide")])
+
+    def test_wide_sigma_pairing_failures_and_reference(self):
+        flags, _ = self.followup_args()
+        source = self.root / "batch/report.json"
+        original = source.read_bytes()
+        with patch.object(study, "update", wraps=zo.update) as updates:
+            report = self.exercise("wide", *flags)
+        self.assertEqual(source.read_bytes(), original)
+        self.assertEqual([u.args[7] for u in updates.call_args_list],
+                         [s for s in (.003, .005, .008, .01) for _ in range(8)])
+        groups = report["summary"]["groups"]
+        self.assertEqual([g["sigma"] for g in groups], list(lozo_followup.SIGMAS))
+        self.assertEqual(groups[0]["final"], json.loads(original)["summary"]["sigmas"][-1]["final"])
+        for group in groups:
+            self.assertEqual(group["final"]["queries"], 8)
+            self.assertEqual(len(group["paired_pp"]), 2)
+            self.assertEqual(len(group["abs_c_above_8"]), 2)
+            self.assertGreater(group["mean_abs_delta"], 0)
+
+        def fail_one_seed(*args):
+            if args[5].seed == 7 and args[7] == .008:
+                raise ArithmeticError("range")
+            return zo.update(*args)
+
+        with patch.object(study, "update", side_effect=fail_one_seed), self.assertRaises(SystemExit):
+            self.exercise("failure", *flags)
+        failed = json.loads((self.root / "failure/report.json").read_text())
+        self.assertEqual(failed["status"], "range_failure")
+        self.assertEqual([g["sigma"] for g in failed["summary"]["groups"]], [.002, .003, .005, .01])
+        with self.assertRaisesRegex(ValueError, "cosine horizon"):
+            self.exercise("wrong", *flags, "--cosine-steps", "10")
+
+    def test_length_horizons_and_exact_prefix_continuation(self):
+        wide, length = self.followup_args()
+        sigma = self.exercise("wide", *wide)["summary"]["selected_sigma"]
+        with patch.object(study, "update", wraps=zo.update) as updates:
+            report = self.exercise("length", *length)
+        self.assertEqual(updates.call_count, 2*(9-4+18+27))
+        self.assertEqual(report["options"]["sigma"], sigma)
+        groups = report["summary"]["groups"]
+        self.assertEqual([g["final"]["samples"] for g in groups], [16, 27, 54, 81])
+        self.assertEqual([g["final"]["queries"] for g in groups], [8, 18, 36, 54])
+        self.assertIn(report["summary"]["selected_target_step"], (4, 9, 18, 27))
+        for run in report["runs"]:
+            horizon = run["config"]["steps"]
+            self.assertEqual(horizon, 9 if run["case"] == "prefix" else run["target_step"])
+            self.assertEqual(run["config"]["sigma"], sigma)
+            for row in run["observations"]:
+                self.assertEqual(row["step_lr"], lozo_lr.step_lr(run["config"], row["step"]))
+            for step in range(9, run["target_step"]+1, 9):
+                self.assertIn(step, [row["step"] for row in run["observations"]])
+
+        # Independent uninterrupted replay of the one-epoch arm, including non-full batches.
+        run = next(r for r in report["runs"] if r["case"] == "epoch-1")
+        spec, params = fixture()
+        ops = AccuracyPlainOps(params)
+        sampler = zo.Directions("lozo", run["seed"], 4, 100)
+        batches = study.training_stream(self.data, SimpleNamespace(batch_size=4), run["seed"], 0)
+        for step in range(1, 10):
+            _, _, x, y = next(batches)
+            zo.update(spec, ops, x, y, x.new_zeros(4, 6), sampler, step, sigma,
+                      lozo_lr.step_lr(run["config"], step))
+        path = self.root / "length" / run["observations"][-1]["checkpoint"]
+        saved = torch.load(path, weights_only=True)
+        for name, value in zip(saved["names"], saved["parameters"], strict=True):
+            self.assertTrue(torch.equal(value, ops.params[name]), name)
+
+    def test_followup_resume_and_reject_changed_prefix(self):
+        wide, length = self.followup_args()
+        self.exercise("wide", *wide)
+        direct = self.exercise("length", *length)
+
+        def interrupt(*args):
+            if args[6] == 10:
+                raise KeyboardInterrupt()
+            return zo.update(*args)
+
+        with patch.object(study, "update", side_effect=interrupt), self.assertRaises(KeyboardInterrupt):
+            self.exercise("restart", *length)
+        partial = json.loads((self.root / "restart/report.json").read_text())
+        self.assertIsNone(study.summary(partial)["selected_target_step"])
+        with patch.object(study, "update", wraps=zo.update) as updates:
+            resumed = self.exercise("restart", *length, "--resume")
+        self.assertEqual(updates.call_args_list[0].args[6], 10)
+        self.assertEqual(resumed["summary"], direct["summary"])
+        prefix = Path(direct["runs"][0]["observations"][-1]["checkpoint"])
+        prefix.write_bytes(b"corrupt")
+        with self.assertRaisesRegex(ValueError, "prefix checkpoint checksum"):
+            self.exercise("corrupt", *length)
