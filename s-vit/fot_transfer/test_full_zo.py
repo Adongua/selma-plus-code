@@ -16,6 +16,7 @@ from fot_image.plaintext_ops import AccuracyPlainOps
 from training.model import fixture, forward
 from . import full_zo as zo
 from . import full_zo_study as study
+from . import lozo_guidance
 from . import lozo_followup, lozo_lr, lozo_scope, lozo_scope_probe, lozo_sigma_batch, lozo_sweep
 from .data import CifarData
 from .lozo_momentum import LowRankMomentum, factor_shape
@@ -232,6 +233,72 @@ class DirectionTests(unittest.TestCase):
                 self.assertAlmostEqual(state.update_l2, length.item(), places=14)
                 raw = torch.cat([z.flatten() for z in directions.values()]).norm()
                 self.assertAlmostEqual(state.raw_update_l2, raw.item()*abs(lr*c), places=14)
+
+    def test_guided_probes_match_frozen_audit_and_dense_history(self):
+        ops = AccuracyPlainOps(self.params)
+        sampler = zo.Directions("lozo", 17, 4, 3)
+        state = LowRankMomentum("guided", .9, alpha=.5)
+        lr, sigma = 1e-6, .002
+        for step in range(1, 9):
+            before = ops.params
+            z = zo.Directions("lozo", 17, 4, 3).sample(before, step)
+            if step in (1, 3, 6):
+                history = {k: torch.zeros_like(p) for k, p in before.items()}
+                direction = z
+            else:
+                _, arms = lozo_guidance.matched(z, history, .5)
+                direction = arms["mixed"]
+            probes = []
+
+            def trace(spec, active, images, zero):
+                self.assertIs(images, self.x)
+                self.assertFalse(torch.is_grad_enabled())
+                probes.append(active.params)
+                return forward(spec, active, images, zero)
+
+            with patch.object(zo, "forward", side_effect=trace):
+                plus, minus, c = zo.update(self.spec, ops, self.x, self.y, self.zero, sampler,
+                                           step, sigma, lr, momentum=state)
+            self.assertEqual(len(probes), 2)
+            self.assertEqual(c, (plus-minus)/(2*sigma*4))
+            self.assertEqual(state.used_history, step not in (1, 3, 6))
+            for k, p in before.items():
+                for probe, sign in zip(probes, (1, -1)):
+                    torch.testing.assert_close(probe[k], p+sign*sigma*direction[k], atol=1e-14, rtol=0)
+                torch.testing.assert_close(ops.params[k], p-lr*c*direction[k], atol=1e-14, rtol=0)
+                history[k] = .9*history[k] + .1*c*direction[k]
+                m = state.buffers[k]
+                self.assertEqual(m.shape, factor_shape(p, 4))
+                lifted = (m @ sampler.bases[k].T).reshape_as(p) if p.ndim >= 2 else m
+                torch.testing.assert_close(lifted, history[k], atol=1e-12, rtol=1e-12)
+
+    def test_guided_zero_alpha_zero_history_and_failed_probe(self):
+        for alpha in (-1., 1., float("nan"), None):
+            with self.assertRaises(ValueError):
+                LowRankMomentum("guided", .9, alpha=alpha)
+        ops = AccuracyPlainOps(self.params)
+        ref = AccuracyPlainOps(self.params)
+        sampler = zo.Directions("lozo", 7, 4, 100)
+        state = LowRankMomentum("guided", .9, alpha=0.)
+        for step in (1, 2, 3):
+            args = (self.x, self.y, self.zero, sampler, step, .002, 1e-6)
+            self.assertEqual(zo.update(self.spec, ops, *args, momentum=state),
+                             zo.update(self.spec, ref, *args))
+            torch.testing.assert_close(ops.params, ref.params, atol=0, rtol=0)
+        state = LowRankMomentum("guided", .9, alpha=.5)
+        with patch.object(zo, "forward", return_value=self.x.new_zeros(3, 3)):
+            for step in (1, 2):
+                zo.update(self.spec, ops, self.x, self.y, self.zero, sampler, step, .002, 1e-6, momentum=state)
+                self.assertFalse(state.used_history)
+        zo.update(self.spec, ops, self.x, self.y, self.zero, sampler, 3, .002, 1e-6, momentum=state)
+        before = ops.params
+        saved = state.buffers
+        with patch.object(zo, "forward", side_effect=[self.x.new_zeros(3, 3), ArithmeticError("minus")]):
+            with self.assertRaisesRegex(ArithmeticError, "minus"):
+                zo.update(self.spec, ops, self.x, self.y, self.zero, sampler, 4, .002, 1e-6, momentum=state)
+        self.assertIs(ops.params, before)
+        self.assertIs(state.buffers, saved)
+        self.assertEqual(state.step, 3)
 
     def test_momentum_restore_across_production_refresh_and_failed_probe(self):
         # A cheap linear classifier exercises actual step 99 -> 100 -> 101.
@@ -669,6 +736,42 @@ class PanelTests(unittest.TestCase):
         resumed["runs"][-1]["observations"][-1]["cumulative"]["train_blocks"] += 1
         with self.assertRaisesRegex(ValueError, "block budget"):
             study.summary(resumed)
+
+    def test_guided_panel_reuses_control_and_replays_exactly(self):
+        flags, _ = self.followup_args()
+        flags[-2] = "--lozo-guided-from"
+        with patch.object(zo, "forward", wraps=forward) as calls:
+            report = self.exercise("guided", *flags)
+        self.assertEqual(calls.call_count, 2*4*2)
+        groups = report["summary"]["groups"]
+        self.assertEqual([g["case"] for g in groups], ["full", "guided"])
+        self.assertEqual(groups[1]["guided_steps"], [3, 3])
+        self.assertEqual(groups[1]["final"]["queries"], 8)
+        self.assertEqual(len(groups[1]["paired_ce"]), 2)
+        self.assertEqual(report["runs"][0]["source_case"], "s0.002-b4")
+        self.assertEqual(report["runs"][1]["config"]["alpha"], .5)
+
+        def interrupt(*args, **kwargs):
+            if args[6] == 3:
+                raise KeyboardInterrupt
+            return zo.update(*args, **kwargs)
+
+        with patch.object(study, "update", side_effect=interrupt), self.assertRaises(KeyboardInterrupt):
+            self.exercise("paused", *flags)
+        partial = json.loads((self.root / "paused/report.json").read_text())
+        self.assertIsNone(study.summary(partial)["selected_case"])
+        with patch.object(zo, "forward", wraps=forward) as calls:
+            resumed = self.exercise("paused", *flags, "--resume")
+        self.assertEqual(calls.call_count, 2*(2+4))
+        self.assertEqual(report["summary"], resumed["summary"])
+        path = report["runs"][1]["observations"][-1]["checkpoint"]
+        a, b = [torch.load(self.root / root / path, weights_only=True) for root in ("guided", "paused")]
+        torch.testing.assert_close(a["parameters"], b["parameters"], rtol=0, atol=0)
+        torch.testing.assert_close(a["momentum"], b["momentum"], rtol=0, atol=0)
+        with patch.object(study, "update", side_effect=ArithmeticError("range")), self.assertRaises(SystemExit):
+            self.exercise("failed", *flags)
+        failed = json.loads((self.root / "failed/report.json").read_text())
+        self.assertIsNone(failed["summary"]["selected_case"])
 
     def test_paired_momentum_budget_and_exact_midwindow_resume(self):
         flags, _ = self.followup_args()

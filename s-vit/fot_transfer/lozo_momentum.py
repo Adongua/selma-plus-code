@@ -1,4 +1,4 @@
-"""Window-local EMA on LOZO factors, with optional lookahead probes."""
+"""Window-local LOZO history for smoothed updates, lookahead or guided probes."""
 import math
 
 import torch
@@ -26,9 +26,13 @@ def _norm(tensors):
 class LowRankMomentum:
     """Persist M only. The seeded sampler reconstructs V on a restart."""
 
-    def __init__(self, optimizer, beta):
-        if optimizer not in ("momentum", "nesterov") or not 0 <= beta < 1:
+    def __init__(self, optimizer, beta, *, alpha=None):
+        if optimizer not in ("momentum", "nesterov", "guided") or not 0 <= beta < 1:
             raise ValueError("invalid LOZO momentum configuration")
+        self.guided = optimizer == "guided"
+        if self.guided != (alpha is not None) or (self.guided and not 0 <= alpha < 1):
+            raise ValueError("guided LOZO requires 0 <= alpha < 1")
+        self.alpha = alpha
         self.lookahead = optimizer == "nesterov"
         self.beta = beta
         self.step = 0
@@ -42,6 +46,31 @@ class LowRankMomentum:
             return _move(params, self.buffers, sampler.bases, lr*self.beta)
         return params
 
+    def guide(self, sampler, random, factors):
+        """Match the frozen diagnostic in weight space, then mix U with the same scalars."""
+        self.used_history = False
+        if self.refresh != sampler.refresh or self.alpha == 0:
+            return random, factors
+        history = {k: (m @ sampler.bases[k].T).reshape_as(random[k]) if k in sampler.bases else m
+                   for k, m in self.buffers.items()}
+        length, past = torch.stack((_norm(random.values()), _norm(history.values()))).tolist()
+        if not 0 < length < math.inf or not math.isfinite(past):
+            raise ArithmeticError("invalid LOZO guidance norm")
+        if past == 0:
+            return random, factors
+        ratio = length/past
+        weight = math.sqrt(1-self.alpha**2)
+        mixed = {k: z*weight + self.alpha*(history[k]*ratio) for k, z in random.items()}
+        norm = _norm(mixed.values()).item()
+        if not 0 < norm < math.inf:
+            raise ArithmeticError("invalid mixed LOZO direction")
+        scale = length/norm
+        # U and M share the current V. Keep the matching low-rank factor for
+        # the next step, without projecting the dense update back through V.
+        low = {k: (u*weight + self.alpha*(self.buffers[k]*ratio))*scale for k, u in factors.items()}
+        self.used_history = True
+        return {k: v*scale for k, v in mixed.items()}, low
+
     def apply(self, params, sampler, step, lr, coefficient, factors, direction):
         # Reset vectors as well as matrices at each refresh. Never use a previous
         # basis' coordinates for either the probes or the actual weight update.
@@ -51,7 +80,11 @@ class LowRankMomentum:
                        for k, u in factors.items()}
         else:
             buffers = {k: u*scale for k, u in factors.items()}
-        updated = _move(params, buffers, sampler.bases, lr)
+        if self.guided:
+            # History steers the probe only. Apply the measured LOZO step once.
+            updated = {k: torch.add(p, direction[k], alpha=-lr*coefficient) for k, p in params.items()}
+        else:
+            updated = _move(params, buffers, sampler.bases, lr)
         # Measure the applied step (including rounding) and the corresponding
         # unsmoothed direction at this probe center, without another forward.
         actual, raw, state = torch.stack((

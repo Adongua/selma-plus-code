@@ -23,7 +23,7 @@ FORMAT = "cifar10_full_zo_sgd_v1"
 
 def summary(report):
     """Report only completed, seed-matched final steps. Keep failures visible."""
-    if report["format"] == lozo_momentum_report.FORMAT:
+    if report["format"] in lozo_momentum_report.PANELS:
         return lozo_momentum_report.summary(report)
     if report["format"] == lozo_scope.FORMAT:
         return lozo_scope.summary(report)
@@ -56,7 +56,7 @@ def summary(report):
 def show(report):
     if report["format"] == lozo_guidance_report.FORMAT:
         return lozo_guidance_report.show(report)
-    if report["format"] == lozo_momentum_report.FORMAT:
+    if report["format"] in lozo_momentum_report.PANELS:
         return lozo_momentum_report.show(report)
     if report["format"] == lozo_signal_report.FORMAT:
         return lozo_signal_report.show(report)

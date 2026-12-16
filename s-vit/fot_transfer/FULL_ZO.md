@@ -8,6 +8,8 @@
 
 用独立训练批次检验历史方向能否改善零阶更新，见 [LOZO 历史方向诊断](LOZO_GUIDANCE.md)。
 
+固定混合系数，在原 LOZO 的训练预算下检验历史引导的连续更新效果，见 [Guided LOZO 全参数训练](LOZO_GUIDED.md)。
+
 使用同一个蒸馏 ViTLite、相同的初始分类头和训练顺序，比较 MeZO、LOZO、Subspace-MeZO。先验证明文效果，再评估三方全参数更新开销。训练不读取官方测试集。原 FoT、ZO-Muon 和三方入口均保持原样。
 
 ## 服务器运行

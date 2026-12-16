@@ -92,6 +92,8 @@ def update(spec, ops, x, y, zero_prompt, sampler, step, sigma, lr, *, phase=None
             factors = {}
             z = sampler.sample(original, step, factors=factors)
             center = momentum.probe_center(original, sampler, step, lr)
+            if momentum.guided:
+                z, factors = momentum.guide(sampler, z, factors)
         def logits():
             return forward(spec, ops, x, zero_prompt)
     else:
