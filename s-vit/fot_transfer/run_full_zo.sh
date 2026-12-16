@@ -37,6 +37,9 @@ case "$stage" in
   lozo-signal)
     module=fot_transfer.lozo_signal
     config=(--source "${LOZO_SIGMA_BATCH_DIR:-$work/lozo-sigma-batch-v1/lozo-sigma-batch}") ;;
+  lozo-guidance)
+    module=fot_transfer.lozo_guidance
+    config=(--source "${LOZO_MOMENTUM_DIR:-$work/lozo-momentum-v1/lozo-momentum}") ;;
   lozo-sigma-wide|lozo-scope|lozo-momentum)
     config=(--methods lozo --seeds 20261108 20261109 20261110
             --steps 4800 --cosine-steps 10002 --eval-every-steps 1200 --log-every 100
@@ -50,7 +53,7 @@ case "$stage" in
   status)
     exec python -m fot_transfer.full_zo_report "$root/${1:-screen}" ;;
   *)
-    echo "usage: bash run_full_zo.sh {smoke|screen|confirm|lozo-lr|lozo-sweep|lozo-sigma-batch|lozo-sigma-wide|lozo-length|lozo-probe|lozo-scope|lozo-signal|lozo-momentum|status [stage]} [flags]" >&2
+    echo "usage: bash run_full_zo.sh {smoke|screen|confirm|lozo-lr|lozo-sweep|lozo-sigma-batch|lozo-sigma-wide|lozo-length|lozo-probe|lozo-scope|lozo-signal|lozo-momentum|lozo-guidance|status [stage]} [flags]" >&2
     exit 2 ;;
 esac
 exec python -u -m "$module" \
