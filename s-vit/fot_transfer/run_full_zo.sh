@@ -9,6 +9,7 @@ export OMP_NUM_THREADS=1
 export CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES-0}"
 
 stage="${1:-screen}"
+module=fot_transfer.full_zo_study
 if [[ $# -gt 0 ]]; then shift; fi
 case "$stage" in
   smoke)
@@ -30,11 +31,14 @@ case "$stage" in
             --steps 4800 --cosine-steps 10002 --eval-every-steps 1200 --log-every 100
             --batch-size 4 --sigma 0.001 --lozo-rank 4 --step-interval 100
             "--${stage}-from" "${LOZO_LR_DIR:-$work/lozo-lr-v1/lozo-lr}") ;;
-  lozo-sigma-wide)
+  lozo-probe)
+    module=fot_transfer.lozo_scope_probe
+    config=(--device cuda) ;;
+  lozo-sigma-wide|lozo-scope)
     config=(--methods lozo --seeds 20261108 20261109 20261110
             --steps 4800 --cosine-steps 10002 --eval-every-steps 1200 --log-every 100
             --batch-size 4 --sigma 0.002 --lozo-rank 4 --step-interval 100
-            --lozo-sigma-wide-from "${LOZO_SIGMA_BATCH_DIR:-$work/lozo-sigma-batch-v1/lozo-sigma-batch}") ;;
+            "--${stage}-from" "${LOZO_SIGMA_BATCH_DIR:-$work/lozo-sigma-batch-v1/lozo-sigma-batch}") ;;
   lozo-length)
     config=(--methods lozo --seeds 20261108 20261109 20261110
             --steps 30006 --eval-every-steps 1200 --log-every 100
@@ -43,10 +47,10 @@ case "$stage" in
   status)
     exec python -m fot_transfer.full_zo_report "$root/${1:-screen}" ;;
   *)
-    echo "usage: bash run_full_zo.sh {smoke|screen|confirm|lozo-lr|lozo-sweep|lozo-sigma-batch|lozo-sigma-wide|lozo-length|status [stage]} [flags]" >&2
+    echo "usage: bash run_full_zo.sh {smoke|screen|confirm|lozo-lr|lozo-sweep|lozo-sigma-batch|lozo-sigma-wide|lozo-length|lozo-probe|lozo-scope|status [stage]} [flags]" >&2
     exit 2 ;;
 esac
-exec python -u -m fot_transfer.full_zo_study \
+exec python -u -m "$module" \
   --archive "$HOME/home/datasets/cifar-10-python.tar.gz" \
   --splits "$work/cifar10-transfer-splits-v1.json" \
   --checkpoint "$repo/mpcvit/mpcvit_checkpoints/mpcvit_tinyimagenet-0.3-kd.pth.tar" \

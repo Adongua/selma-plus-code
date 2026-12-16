@@ -5,7 +5,7 @@ import math
 import torch
 import torch.nn.functional as F
 
-from training.model import forward
+from training.model import classify, forward, forward_blocks, forward_prefix
 
 
 METHODS = ("mezo", "lozo", "subspace-mezo")
@@ -43,7 +43,7 @@ class Directions:
         self.bases, self.refresh = bases, index
 
     @torch.no_grad()
-    def sample(self, params, step):
+    def sample(self, params, step, active=None):
         if step < 1:
             raise ValueError("steps start at one")
         # Match the upstream refresh schedule: first step, then exact multiples.
@@ -60,6 +60,10 @@ class Directions:
             else:
                 shape = (self.bases[key].shape[1], p.numel() // p.shape[0])
             z = torch.randn(shape, generator=rng, device=p.device, dtype=p.dtype)
+            # Advance the original random stream even for a frozen parameter. Shared
+            # tensors then get the exact same direction as in the full-model control.
+            if active is not None and key not in active:
+                continue
             if key in self.bases:
                 basis = self.bases[key]
                 z = z @ basis.T if self.method == "lozo" else basis @ z
@@ -68,21 +72,38 @@ class Directions:
 
 
 @torch.no_grad()
-def update(spec, ops, x, y, zero_prompt, sampler, step, sigma, lr):
+def update(spec, ops, x, y, zero_prompt, sampler, step, sigma, lr, *, phase=None):
     """On failure leave the unperturbed model intact. No RNG replay within a step."""
     if not (0 < sigma < math.inf and 0 < lr < math.inf):
         raise ValueError("sigma and lr must be finite and positive")
     center = ops.params
-    z = sampler.sample(center, step)
+    if phase is None:
+        z = sampler.sample(center, step)
+        def logits():
+            return forward(spec, ops, x, zero_prompt)
+    else:
+        start = phase["start"]
+        active = set(phase["keys"])
+        depth = len(spec["blocks"])
+        if not active or not active <= center.keys() or any(
+                not k.startswith(("head.", "norm.")) and
+                not (k.startswith("b") and start <= int(k.split(".")[0][1:]) < depth)
+                for k in active):
+            raise ValueError("active parameters must belong to the uncached suffix")
+        z = sampler.sample(center, step, active)
+        # Valid for the two probes of this batch only. Never persist activations.
+        hidden = forward_prefix(spec, ops, x, zero_prompt, start)
+        def logits():
+            return classify(spec, ops, forward_blocks(spec, ops, hidden, start, depth))
 
     def shifted(scale):
-        return {key: torch.add(p, z[key], alpha=scale) for key, p in center.items()}
+        return {k: torch.add(p, z[k], alpha=scale) if k in z else p for k, p in center.items()}
 
     try:
         ops.params = shifted(sigma)
-        plus = F.cross_entropy(forward(spec, ops, x, zero_prompt), y)
+        plus = F.cross_entropy(logits(), y)
         ops.params = shifted(-sigma)
-        minus = F.cross_entropy(forward(spec, ops, x, zero_prompt), y)
+        minus = F.cross_entropy(logits(), y)
     finally:
         ops.params = center
 
@@ -93,7 +114,7 @@ def update(spec, ops, x, y, zero_prompt, sampler, step, sigma, lr):
     if not math.isfinite(coefficient):
         raise ArithmeticError("nonfinite ZO coefficient")
     new_params = shifted(-lr * coefficient)
-    if not torch.isfinite(torch.stack([p.abs().amax() for p in new_params.values()])).all():
+    if not torch.isfinite(torch.stack([new_params[k].abs().amax() for k in z])).all():
         raise ArithmeticError("nonfinite updated model")
     ops.params = new_params
     return plus, minus, coefficient

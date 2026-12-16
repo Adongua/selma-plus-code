@@ -11,7 +11,7 @@ import torch.nn.functional as F
 from fot_image.plaintext_ops import AccuracyPlainOps
 from hattention.student_checkpoint import file_sha256
 from training.model import forward
-from . import lozo_followup, lozo_lr, lozo_sigma_batch, lozo_sweep
+from . import lozo_followup, lozo_lr, lozo_scope, lozo_sigma_batch, lozo_sweep
 from .common import install_head, load_data, load_head, source_model
 from .data import CifarData, balanced_subset
 from .full_zo import Directions, METHODS, update
@@ -34,6 +34,7 @@ def arguments(argv):
     rates.add_argument("--lozo-sigma-batch-from", help="LOZO LR panel with D control for sigma and batch size")
     rates.add_argument("--lozo-sigma-wide-from", help="sigma/batch panel with the 0.002, BS=4 reference")
     rates.add_argument("--lozo-length-from", help="finished wide sigma study for 1, 2 and 3 epoch schedules")
+    rates.add_argument("--lozo-scope-from", help="sigma/batch panel for the paired parameter-scope study")
     p.add_argument("--cosine-steps", type=int, help="original cosine horizon for the LOZO sweep")
     p.add_argument("--decay-after", type=int, help="last fixed step of the delayed cosine arm")
     p.add_argument("--device", choices=("cpu", "cuda"), default="cuda")
@@ -54,7 +55,7 @@ def arguments(argv):
     if a.lozo_length_from and a.sigma is not None:
         p.error("the LOZO length study selects sigma from its source report")
     if a.sigma is None:
-        a.sigma = lozo_followup.SIGMAS[0] if a.lozo_sigma_wide_from else .001
+        a.sigma = lozo_followup.SIGMAS[0] if a.lozo_sigma_wide_from or a.lozo_scope_from else .001
     if min(a.steps, a.batch_size, a.eval_batch_size, a.val_samples, a.eval_every_steps,
            a.log_every, a.lozo_rank, a.subspace_rank, a.step_interval, a.threads) < 1:
         p.error("counts must be positive")
@@ -70,19 +71,19 @@ def arguments(argv):
             p.error("use --methods lozo with --decay-after at an intermediate evaluation step")
     elif a.decay_after is not None:
         p.error("--decay-after requires --lozo-baseline")
-    short = a.lozo_sweep_from or a.lozo_sigma_batch_from or a.lozo_sigma_wide_from
+    short = a.lozo_sweep_from or a.lozo_sigma_batch_from or a.lozo_sigma_wide_from or a.lozo_scope_from
     if short or a.lozo_length_from:
         if a.methods != ["lozo"] or (a.lozo_rank, a.step_interval) != lozo_sweep.CONTROL:
             p.error("LOZO comparisons require --methods lozo and r4/v100")
         if not a.lozo_sweep_from and a.batch_size != 4:
-            p.error("LOZO sigma and length comparisons require batch size 4")
+            p.error("LOZO sigma, scope and length comparisons require batch size 4")
     if short:
         if not a.cosine_steps or a.steps >= a.cosine_steps or a.steps % a.eval_every_steps:
             p.error("LOZO sweep requires an evaluation step before --cosine-steps")
         if a.lozo_sigma_batch_from and a.sigma != lozo_sigma_batch.CONTROL[0]:
             p.error("sigma/batch control requires sigma=0.001")
-        if a.lozo_sigma_wide_from and a.sigma != lozo_followup.SIGMAS[0]:
-            p.error("wide sigma control requires sigma=0.002")
+        if (a.lozo_sigma_wide_from or a.lozo_scope_from) and a.sigma != lozo_followup.SIGMAS[0]:
+            p.error("wide sigma and scope controls require sigma=0.002")
     elif a.cosine_steps is not None:
         p.error("--cosine-steps requires a LOZO sweep")
     if a.device == "cuda" and not torch.cuda.is_available():
@@ -205,13 +206,17 @@ def train_arm(a, report, run, spec, params, data, validation, ref, subset, zero)
                    rank=sampler.rank, interval=sampler.interval)
     target = run.get("target_step", a.steps)
     epoch_steps = report["options"].get("epoch_steps")
+    phases = run.get("phases")
     emit("arm_started", **tag, completed=completed, target=target)
     for step in range(completed+1, target+1):
         run["attempted_step"] = step
         epoch, owner, x, y = next(batches)
         step_lr = lozo_lr.step_lr(run["config"], step)
+        phase = phases[(step-1) % len(phases)] if phases else None
         plus, minus, c = update(spec, ops, x.to(a.device), y.to(a.device), zero,
-                                sampler, step, sigma, step_lr)
+                                sampler, step, sigma, step_lr, **({"phase": phase} if phase else {}))
+        if phase:
+            stats["train_blocks"] = stats.get("train_blocks", 0) + phase["block_calls"]
         max_abs_lr_c = max(max_abs_lr_c, abs(step_lr*c))
         stats["samples"] += len(y)
         stats["perturbed_ce_sum"] += len(y)*(plus+minus)/2
@@ -261,7 +266,7 @@ def seed_runs(a, report, seed):
 
 
 def training_groups(a, report, sweep):
-    if report["format"] in (lozo_followup.WIDE, lozo_followup.LENGTH):
+    if report["format"] in (lozo_followup.WIDE, lozo_followup.LENGTH, lozo_scope.FORMAT):
         # Make all paired scores available for one setting before the next, longer run.
         for case in dict.fromkeys(r["case"] for r in report["runs"]):
             for run in report["runs"]:
@@ -291,13 +296,18 @@ def main(argv=None):
     hashes["archive"] = archive["archive_sha256"]
     hashes["validation_ids"] = hashlib.sha256(json.dumps(ids).encode()).hexdigest()
     options = {k: v for k, v in vars(a).items() if k not in ("resume", "log_every")}
-    for key in ("lozo_sigma_batch_from", "lozo_sweep_from", "lozo_sigma_wide_from", "lozo_length_from"):
+    for key in ("lozo_sigma_batch_from", "lozo_sweep_from", "lozo_sigma_wide_from",
+                "lozo_length_from", "lozo_scope_from"):
         if not options[key]:
             options.pop(key)
     if not a.cosine_steps:
         options.pop("cosine_steps")
     sweep = lozo_sigma_batch if a.lozo_sigma_batch_from else lozo_sweep if a.lozo_sweep_from else None
-    if a.lozo_sigma_wide_from:
+    if a.lozo_scope_from:
+        control, digest, runs = lozo_scope.load_control(options, hashes, spec, params)
+        options["sweep_source_sha256"] = digest
+        fmt, rates = lozo_scope.FORMAT, None
+    elif a.lozo_sigma_wide_from:
         control, digest, runs = lozo_followup.wide_runs(options, hashes)
         options["sweep_source_sha256"] = digest
         fmt, rates = lozo_followup.WIDE, None
@@ -326,12 +336,18 @@ def main(argv=None):
         if (report["format"] != fmt or report["hashes"] != hashes
                 or report["options"] != options or report["rates"] != rates):
             raise ValueError("resume requires identical settings, rates, data and weights")
+        if a.lozo_scope_from:
+            for saved, planned in zip(report["runs"], runs, strict=True):
+                if any(saved[k] != planned[k] for k in ("seed", "case", "config", "phases")):
+                    raise ValueError("scope schedule changed on resume")
     else:
         report = dict(format=fmt, options=options, rates=rates, hashes=hashes, status="running",
                       trainable_parameters=sum(p.numel() for p in params.values()), runs=runs,
                       allow_gelu_out_of_range=bool(head["allow_plaintext_gelu_out_of_range"]),
                       scope="Plaintext validation. Training queries exclude evaluation batches.",
                       initial_training_subset={})
+        if a.lozo_scope_from:
+            report["model_parameters"] = report.pop("trainable_parameters")
     ops = AccuracyPlainOps(params, report["allow_gelu_out_of_range"])
     zero = params["cls"].new_zeros(spec["patches"], spec["dim"])
     initial, ref = evaluate(spec, ops, validation, a, zero, 0)
@@ -348,7 +364,10 @@ def main(argv=None):
     if not a.resume:
         root.mkdir(parents=True, mode=0o700)
         save_report(root, report)
-    if a.lozo_sigma_wide_from:
+    if a.lozo_scope_from:
+        emit("scope_started", **initial, scopes=lozo_scope.CASES, sigma=a.sigma, target=a.steps,
+             cosine_steps=a.cosine_steps, model_parameters=report["model_parameters"])
+    elif a.lozo_sigma_wide_from:
         emit("sigma_wide_started", **initial, sigmas=lozo_followup.SIGMAS, cosine_steps=a.cosine_steps,
              target=a.steps, baseline=a.sigma)
     elif a.lozo_length_from:

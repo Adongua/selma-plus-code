@@ -16,11 +16,86 @@ from fot_image.plaintext_ops import AccuracyPlainOps
 from training.model import fixture, forward
 from . import full_zo as zo
 from . import full_zo_study as study
-from . import lozo_followup, lozo_lr, lozo_sigma_batch, lozo_sweep
+from . import lozo_followup, lozo_lr, lozo_scope, lozo_scope_probe, lozo_sigma_batch, lozo_sweep
 from .data import CifarData
 
 
+def nine_blocks():
+    from training.model import fixture as mini
+    spec, params = mini()
+    # Retain the original RSA path once. Repeating its toy weights nine times
+    # violates the denominator bound on this four-patch fixture.
+    spec["blocks"] += [dict(spec["blocks"][0], paths=["lsa", "lsa", "mixer"]) for _ in range(8)]
+    template = {k: v for k, v in params.items() if k.startswith("b0.")}
+    for i in range(1, 9):
+        params.update({k.replace("b0.", f"b{i}."): v.clone() for k, v in template.items()})
+    return spec, params
+
+
 class DirectionTests(unittest.TestCase):
+    def test_signal_probe_never_updates(self):
+        spec, params = nine_blocks()
+        before = {k: p.clone() for k, p in params.items()}
+        ops = AccuracyPlainOps(params)
+        z = zo.Directions("lozo", 7, 4, 100).sample(params, 1)
+        with patch.object(lozo_scope_probe, "forward", wraps=forward) as calls:
+            delta = lozo_scope_probe.measure(spec, params, ops, z, self.x, self.y, self.zero, .002)
+        self.assertEqual(calls.call_count, 12)
+        self.assertEqual(set(delta)-{"all"}, {lozo_scope_probe.part(k) for k in params})
+        self.assertIs(ops.params, params)
+        torch.testing.assert_close(before, params, rtol=0, atol=0)
+        report = lozo_scope_probe.summarize([dict(delta=dict(zip(lozo_scope_probe.PARTS, [3, 2, 1, 0, -1, 1])))])
+        self.assertEqual(report["relative_residual"], 0)
+        self.assertEqual(report["parts"]["last3"]["opposite"], 1)
+        self.assertEqual(report["parts"]["middle3"]["ties"], 1)
+
+    def test_cached_pair_equals_two_uncached_forwards(self):
+        spec, params = nine_blocks()
+        sampler = zo.Directions("lozo", 7, 4, 100)
+        sigma, lr = .002, 1e-6
+        for case in lozo_scope.CASES[1:]:
+            for phase in lozo_scope.phases(case, 9, params):
+                start = phase["start"]
+                with self.subTest(case=case, start=start):
+                    ops = AccuracyPlainOps(params)
+                    trace = []
+                    ops.trace = SimpleNamespace(block_start=trace.append, block_end=lambda _: None)
+                    with patch.object(zo, "classify", wraps=zo.classify) as scores:
+                        plus, minus, c = zo.update(spec, ops, self.x, self.y, self.zero,
+                                                  sampler, 100, sigma, lr, phase=phase)
+                    self.assertEqual(scores.call_count, 2)
+                    self.assertEqual(trace, list(range(1, 10)) + list(range(start+1, 10)))
+                    self.assertEqual(len(trace), phase["block_calls"])
+                    z = zo.Directions("lozo", 7, 4, 100).sample(params, 100)
+                    for sign, ce in ((1, plus), (-1, minus)):
+                        changed = {k: torch.add(params[k], z[k], alpha=sign*sigma) for k in phase["keys"]}
+                        expected = forward(spec, AccuracyPlainOps({**params, **changed}), self.x, self.zero)
+                        self.assertEqual(F.cross_entropy(expected, self.y).item(), ce)
+                    self.assertEqual(c, (plus-minus)/(2*sigma*4))
+                    for k, p in params.items():
+                        if k in phase["keys"]:
+                            self.assertTrue(torch.equal(ops.params[k], torch.add(p, z[k], alpha=-lr*c)))
+                        else:
+                            self.assertIs(ops.params[k], p)
+        with self.assertRaisesRegex(ValueError, "uncached"):
+            zo.update(spec, ops, self.x, self.y, self.zero, sampler, 101, sigma, lr,
+                      phase=dict(start=8, keys=["b7.qkv.weight"]))
+
+    def test_scope_masks(self):
+        _, params = nine_blocks()
+        def keys(case):
+            return [set(p["keys"]) for p in lozo_scope.phases(case, 9, params)]
+
+        self.assertEqual(keys("head")[0], {"head.weight", "head.bias"})
+        self.assertEqual(set.union(*keys("cycle3")), keys("last3")[0])
+        self.assertEqual(len(keys("middle3")[0]), len(keys("last3")[0]))
+        self.assertEqual(keys("last3")[0] & keys("middle3")[0],
+                         {"norm.weight", "norm.bias", "head.weight", "head.bias"})
+        self.assertIn("b6.pre.weight", keys("affine3")[0])
+        self.assertIn("b8.fc1.bias", keys("affine3")[0])
+        self.assertNotIn("b7.qkv.weight", keys("affine3")[0])
+        self.assertFalse(any(k.startswith("b7.") for k in keys("last1")[0]))
+
     def test_sigma_batch_budgets_and_ties(self):
         options = dict(steps=4800, batch_size=4)
         self.assertEqual([lozo_sigma_batch.matched_step(options, b) for b in lozo_sigma_batch.BATCHES],
@@ -480,6 +555,39 @@ class PanelTests(unittest.TestCase):
         self.exercise("batch", *short, "--lozo-sigma-batch-from", str(self.root / "lr"))
         return ([*short, "--lozo-sigma-wide-from", str(self.root / "batch")],
                 [*common, "--methods", "lozo", "--steps", "27", "--lozo-length-from", str(self.root / "wide")])
+
+    @patch(__name__ + ".fixture", side_effect=nine_blocks)
+    def test_parameter_scope_panel(self, _):
+        flags, _ = self.followup_args()
+        flags[-2] = "--lozo-scope-from"
+        with self.assertRaisesRegex(ValueError, "cosine horizon"):
+            self.exercise("bad", *flags, "--cosine-steps", "10")
+        with patch.object(study, "update", wraps=zo.update) as updates:
+            report = self.exercise("scope", *flags)
+        self.assertEqual(updates.call_count, 6*2*4)
+        groups = report["summary"]["groups"]
+        self.assertEqual([g["case"] for g in groups], list(lozo_scope.CASES))
+        self.assertEqual([g["train_blocks"] for g in groups], [72, 36, 40, 48, 60, 48, 42])
+        self.assertEqual(groups[0]["trainable_parameters"], report["model_parameters"])
+        self.assertEqual(groups[3]["trainable_parameters"], groups[4]["trainable_parameters"])
+        self.assertEqual(groups[6]["mean_active"]*4, groups[3]["trainable_parameters"])
+        self.assertEqual(report["runs"][1]["observations"][-1]["parameter_delta_l2"]["backbone"], 0.)
+        self.assertEqual(report["runs"][0]["source_case"], "s0.002-b4")
+
+        def interrupt(*args, **kwargs):
+            if args[6] == 3 and kwargs["phase"]["start"] == 8 and "head.weight" not in kwargs["phase"]["keys"]:
+                raise KeyboardInterrupt
+            return zo.update(*args, **kwargs)
+
+        with patch.object(study, "update", side_effect=interrupt), self.assertRaises(KeyboardInterrupt):
+            self.exercise("paused", *flags)
+        partial = json.loads((self.root / "paused/report.json").read_text())
+        self.assertIsNone(study.summary(partial)["selected_scope"])
+        resumed = self.exercise("paused", *flags, "--resume")
+        self.assertEqual(resumed["summary"], report["summary"])
+        resumed["runs"][-1]["observations"][-1]["cumulative"]["train_blocks"] += 1
+        with self.assertRaisesRegex(ValueError, "block budget"):
+            study.summary(resumed)
 
     def test_wide_sigma_pairing_failures_and_reference(self):
         flags, _ = self.followup_args()

@@ -115,13 +115,26 @@ class PlainOps:
 
 def forward(spec, ops, images, prompt):
     """Add [patches,dim] prompt to patch embeddings; CLS/token count unchanged."""
+    return classify(spec, ops, forward_prefix(spec, ops, images, prompt, len(spec['blocks'])))
+
+
+def forward_prefix(spec, ops, images, prompt, stop):
+    """Embed images and execute blocks [0, stop), preserving all patch tokens."""
     p = ops.params
     x = ops.conv(images, spec).flatten(2, 3).transpose(1, 2)
     x = x + prompt.reshape(1, spec['patches'], spec['dim'])
     x = ops.cat([p['cls'].expand(x.shape[0], 1, spec['dim']), x], dim=1)
     if 'pos' in p:
         x = x + p['pos']
-    for i, block in enumerate(spec['blocks']):
+    return forward_blocks(spec, ops, x, 0, stop)
+
+
+def forward_blocks(spec, ops, x, start, stop):
+    """Execute a half-open block interval with the original global block indices."""
+    if not 0 <= start <= stop <= len(spec['blocks']):
+        raise ValueError("invalid transformer block interval")
+    for i in range(start, stop):
+        block = spec['blocks'][i]
         key = f'b{i}'
         trace = getattr(ops, 'trace', None)
         if trace:
@@ -142,6 +155,10 @@ def forward(spec, ops, images, prompt):
         x = x + ops.linear(ops.gelu(y), key+'.fc2')
         if trace:
             trace.block_end(i + 1)
+    return x
+
+
+def classify(spec, ops, x):
     ops.check(x, 64, 'final_norm_input')
     out = ops.linear(ops.norm(x, 'norm', spec['norm_eps'])[:, 0], 'head')
     ops.check(out, 64, 'logits')
