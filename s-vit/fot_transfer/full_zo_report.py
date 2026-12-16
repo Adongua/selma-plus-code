@@ -5,10 +5,12 @@ import statistics
 from pathlib import Path
 
 if __package__:
+    from . import lozo_momentum_report
     from . import lozo_followup, lozo_lr, lozo_scope, lozo_sigma_batch, lozo_signal_report, lozo_sweep
 else:  # Allow inspecting a report directly with python path/to/full_zo_report.py.
     import lozo_followup
     import lozo_lr
+    import lozo_momentum_report
     import lozo_scope
     import lozo_sigma_batch
     import lozo_signal_report
@@ -20,6 +22,8 @@ FORMAT = "cifar10_full_zo_sgd_v1"
 
 def summary(report):
     """Report only completed, seed-matched final steps. Keep failures visible."""
+    if report["format"] == lozo_momentum_report.FORMAT:
+        return lozo_momentum_report.summary(report)
     if report["format"] == lozo_scope.FORMAT:
         return lozo_scope.summary(report)
     if report["format"] in (lozo_followup.WIDE, lozo_followup.LENGTH):
@@ -49,6 +53,8 @@ def summary(report):
 
 
 def show(report):
+    if report["format"] == lozo_momentum_report.FORMAT:
+        return lozo_momentum_report.show(report)
     if report["format"] == lozo_signal_report.FORMAT:
         return lozo_signal_report.show(report)
     if report["format"] == lozo_scope.FORMAT:

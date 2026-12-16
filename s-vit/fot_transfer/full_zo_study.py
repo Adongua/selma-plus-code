@@ -11,12 +11,13 @@ import torch.nn.functional as F
 from fot_image.plaintext_ops import AccuracyPlainOps
 from hattention.student_checkpoint import file_sha256
 from training.model import forward
-from . import lozo_followup, lozo_lr, lozo_scope, lozo_sigma_batch, lozo_sweep
+from . import lozo_followup, lozo_lr, lozo_momentum_report, lozo_scope, lozo_sigma_batch, lozo_sweep
 from .common import install_head, load_data, load_head, source_model
 from .data import CifarData, balanced_subset
 from .full_zo import Directions, METHODS, update
 from .full_zo_report import FORMAT, show, summary
 from .grid_fot import evaluate, save_report, training_stream
+from .lozo_momentum import LowRankMomentum, factor_shape
 from .train import emit
 
 
@@ -35,6 +36,7 @@ def arguments(argv):
     rates.add_argument("--lozo-sigma-wide-from", help="sigma/batch panel with the 0.002, BS=4 reference")
     rates.add_argument("--lozo-length-from", help="finished wide sigma study for 1, 2 and 3 epoch schedules")
     rates.add_argument("--lozo-scope-from", help="sigma/batch panel for the paired parameter-scope study")
+    rates.add_argument("--lozo-momentum-from", help="sigma/batch panel for the paired low-rank momentum study")
     p.add_argument("--cosine-steps", type=int, help="original cosine horizon for the LOZO sweep")
     p.add_argument("--decay-after", type=int, help="last fixed step of the delayed cosine arm")
     p.add_argument("--device", choices=("cpu", "cuda"), default="cuda")
@@ -54,8 +56,9 @@ def arguments(argv):
     a = p.parse_args(argv)
     if a.lozo_length_from and a.sigma is not None:
         p.error("the LOZO length study selects sigma from its source report")
+    sigma_control = a.lozo_sigma_wide_from or a.lozo_scope_from or a.lozo_momentum_from
     if a.sigma is None:
-        a.sigma = lozo_followup.SIGMAS[0] if a.lozo_sigma_wide_from or a.lozo_scope_from else .001
+        a.sigma = lozo_followup.SIGMAS[0] if sigma_control else .001
     if min(a.steps, a.batch_size, a.eval_batch_size, a.val_samples, a.eval_every_steps,
            a.log_every, a.lozo_rank, a.subspace_rank, a.step_interval, a.threads) < 1:
         p.error("counts must be positive")
@@ -71,19 +74,19 @@ def arguments(argv):
             p.error("use --methods lozo with --decay-after at an intermediate evaluation step")
     elif a.decay_after is not None:
         p.error("--decay-after requires --lozo-baseline")
-    short = a.lozo_sweep_from or a.lozo_sigma_batch_from or a.lozo_sigma_wide_from or a.lozo_scope_from
+    short = a.lozo_sweep_from or a.lozo_sigma_batch_from or sigma_control
     if short or a.lozo_length_from:
         if a.methods != ["lozo"] or (a.lozo_rank, a.step_interval) != lozo_sweep.CONTROL:
             p.error("LOZO comparisons require --methods lozo and r4/v100")
         if not a.lozo_sweep_from and a.batch_size != 4:
-            p.error("LOZO sigma, scope and length comparisons require batch size 4")
+            p.error("LOZO sigma, scope, momentum and length comparisons require batch size 4")
     if short:
         if not a.cosine_steps or a.steps >= a.cosine_steps or a.steps % a.eval_every_steps:
             p.error("LOZO sweep requires an evaluation step before --cosine-steps")
         if a.lozo_sigma_batch_from and a.sigma != lozo_sigma_batch.CONTROL[0]:
             p.error("sigma/batch control requires sigma=0.001")
-        if (a.lozo_sigma_wide_from or a.lozo_scope_from) and a.sigma != lozo_followup.SIGMAS[0]:
-            p.error("wide sigma and scope controls require sigma=0.002")
+        if sigma_control and a.sigma != lozo_followup.SIGMAS[0]:
+            p.error("wide sigma, scope and momentum controls require sigma=0.002")
     elif a.cosine_steps is not None:
         p.error("--cosine-steps requires a LOZO sweep")
     if a.device == "cuda" and not torch.cuda.is_available():
@@ -143,20 +146,22 @@ def train_metrics(spec, ops, subset, zero):
     return dict(samples=count, top1=correct/count, loss=loss/count, batch_queries=len(subset))
 
 
-def checkpoint(root, report, run, row, params):
+def checkpoint(root, report, run, row, params, momentum=None):
     label = run.get("case", str(run["lr"]))
     path = root / str(run["seed"]) / run["method"] / label / f"step-{row['step']:06d}.pt"
     path.parent.mkdir(parents=True, exist_ok=True)
     # Same names/parameters layout as the existing full-model test evaluator.
     state = dict(names=list(params), parameters=[p.cpu() for p in params.values()],
                  step=row["step"], epoch=row["epoch"], config=run["config"], hashes=report["hashes"])
+    if momentum is not None:
+        state["momentum"] = momentum.state_dict()
     tmp = path.with_suffix(".tmp")
     torch.save(state, tmp)
     tmp.replace(path)
     row.update(checkpoint=str(path.relative_to(root)), sha256=file_sha256(path))
 
 
-def restore(root, report, run, ops):
+def restore(root, report, run, ops, momentum=None, sampler=None):
     if not run["observations"]:
         return 0, dict(samples=0, perturbed_ce_sum=0., max_abs_c=0., abs_delta_sum=0.,
                        abs_c_above_8=0)
@@ -173,6 +178,8 @@ def restore(root, report, run, ops):
     for key, value in values.items():
         if value.shape != ops.params[key].shape or value.dtype != ops.params[key].dtype:
             raise ValueError("checkpoint parameter mismatch")
+    if momentum is not None:
+        momentum.restore(saved.get("momentum"), ops.params, sampler, row["step"])
     ops.params = {k: p.to(ops.params[k].device) for k, p in values.items()}
     for key in ("gelu_out_of_range_calls", "gelu_out_of_range_elements", "gelu_max_abs"):
         setattr(ops, key, row["range_audit"][key])
@@ -191,10 +198,13 @@ def delta_norms(params, original):
 def train_arm(a, report, run, spec, params, data, validation, ref, subset, zero):
     root = Path(a.output)
     ops = AccuracyPlainOps(params, report["allow_gelu_out_of_range"])
-    completed, stats = restore(root, report, run, ops)
-    max_abs_lr_c = run["observations"][-1]["max_abs_lr_c"] if completed else 0.
     seed, method, lr = run["seed"], run["method"], run["lr"]
     sampler = Directions(method, seed, run["config"]["rank"] or 1, run["config"]["interval"])
+    momentum = None
+    if "optimizer" in run["config"]:
+        momentum = LowRankMomentum(run["config"]["optimizer"], run["config"]["beta"])
+    completed, stats = restore(root, report, run, ops, momentum, sampler)
+    max_abs_lr_c = run["observations"][-1]["max_abs_lr_c"] if completed else 0.
     sigma = run["config"]["sigma"]
     batch_size = run["config"].get("batch_size", a.batch_size)
     # Only training follows the arm's batch size. The diagnostic subset stays fixed.
@@ -213,8 +223,15 @@ def train_arm(a, report, run, spec, params, data, validation, ref, subset, zero)
         epoch, owner, x, y = next(batches)
         step_lr = lozo_lr.step_lr(run["config"], step)
         phase = phases[(step-1) % len(phases)] if phases else None
+        kwargs = {"phase": phase} if phase else {}
+        if momentum is not None:
+            kwargs["momentum"] = momentum
         plus, minus, c = update(spec, ops, x.to(a.device), y.to(a.device), zero,
-                                sampler, step, sigma, step_lr, **({"phase": phase} if phase else {}))
+                                sampler, step, sigma, step_lr, **kwargs)
+        if momentum is not None:
+            stats["update_l2_sum"] = stats.get("update_l2_sum", 0.) + momentum.update_l2
+            stats["raw_update_l2_sum"] = stats.get("raw_update_l2_sum", 0.) + momentum.raw_update_l2
+            stats["max_update_l2"] = max(stats.get("max_update_l2", 0.), momentum.update_l2)
         if phase:
             stats["train_blocks"] = stats.get("train_blocks", 0) + phase["block_calls"]
         max_abs_lr_c = max(max_abs_lr_c, abs(step_lr*c))
@@ -238,7 +255,7 @@ def train_arm(a, report, run, spec, params, data, validation, ref, subset, zero)
                    step_lr=step_lr, max_abs_lr_c=max_abs_lr_c,
                    training_subset=train, validation=val, range_audit=ops.range_report(),
                    parameter_delta_l2=delta_norms(ops.params, params))
-        checkpoint(root, report, run, row, ops.params)
+        checkpoint(root, report, run, row, ops.params, momentum)
         run["observations"].append(row)
         if step == target:
             run["status"] = "completed"
@@ -266,7 +283,8 @@ def seed_runs(a, report, seed):
 
 
 def training_groups(a, report, sweep):
-    if report["format"] in (lozo_followup.WIDE, lozo_followup.LENGTH, lozo_scope.FORMAT):
+    if report["format"] in (lozo_followup.WIDE, lozo_followup.LENGTH, lozo_scope.FORMAT,
+                            lozo_momentum_report.FORMAT):
         # Make all paired scores available for one setting before the next, longer run.
         for case in dict.fromkeys(r["case"] for r in report["runs"]):
             for run in report["runs"]:
@@ -297,13 +315,17 @@ def main(argv=None):
     hashes["validation_ids"] = hashlib.sha256(json.dumps(ids).encode()).hexdigest()
     options = {k: v for k, v in vars(a).items() if k not in ("resume", "log_every")}
     for key in ("lozo_sigma_batch_from", "lozo_sweep_from", "lozo_sigma_wide_from",
-                "lozo_length_from", "lozo_scope_from"):
+                "lozo_length_from", "lozo_scope_from", "lozo_momentum_from"):
         if not options[key]:
             options.pop(key)
     if not a.cosine_steps:
         options.pop("cosine_steps")
     sweep = lozo_sigma_batch if a.lozo_sigma_batch_from else lozo_sweep if a.lozo_sweep_from else None
-    if a.lozo_scope_from:
+    if a.lozo_momentum_from:
+        control, digest, runs = lozo_momentum_report.load_control(options, hashes)
+        options["sweep_source_sha256"] = digest
+        fmt, rates = lozo_momentum_report.FORMAT, None
+    elif a.lozo_scope_from:
         control, digest, runs = lozo_scope.load_control(options, hashes, spec, params)
         options["sweep_source_sha256"] = digest
         fmt, rates = lozo_scope.FORMAT, None
@@ -336,10 +358,12 @@ def main(argv=None):
         if (report["format"] != fmt or report["hashes"] != hashes
                 or report["options"] != options or report["rates"] != rates):
             raise ValueError("resume requires identical settings, rates, data and weights")
-        if a.lozo_scope_from:
+        if a.lozo_scope_from or a.lozo_momentum_from:
             for saved, planned in zip(report["runs"], runs, strict=True):
-                if any(saved[k] != planned[k] for k in ("seed", "case", "config", "phases")):
-                    raise ValueError("scope schedule changed on resume")
+                if any(saved.get(k) != planned.get(k) for k in ("seed", "case", "config", "phases")):
+                    raise ValueError("LOZO schedule changed on resume")
+                if a.lozo_momentum_from and planned.get("source_case") and saved != planned:
+                    raise ValueError("LOZO reference changed on resume")
     else:
         report = dict(format=fmt, options=options, rates=rates, hashes=hashes, status="running",
                       trainable_parameters=sum(p.numel() for p in params.values()), runs=runs,
@@ -348,6 +372,9 @@ def main(argv=None):
                       initial_training_subset={})
         if a.lozo_scope_from:
             report["model_parameters"] = report.pop("trainable_parameters")
+        if a.lozo_momentum_from:
+            report["momentum_elements"] = sum(math.prod(factor_shape(p, a.lozo_rank))
+                                               for p in params.values())
     ops = AccuracyPlainOps(params, report["allow_gelu_out_of_range"])
     zero = params["cls"].new_zeros(spec["patches"], spec["dim"])
     initial, ref = evaluate(spec, ops, validation, a, zero, 0)
@@ -364,7 +391,11 @@ def main(argv=None):
     if not a.resume:
         root.mkdir(parents=True, mode=0o700)
         save_report(root, report)
-    if a.lozo_scope_from:
+    if a.lozo_momentum_from:
+        emit("momentum_started", **initial, cases=lozo_momentum_report.CASES,
+             beta=lozo_momentum_report.BETA, sigma=a.sigma, target=a.steps,
+             cosine_steps=a.cosine_steps, momentum_elements=report["momentum_elements"])
+    elif a.lozo_scope_from:
         emit("scope_started", **initial, scopes=lozo_scope.CASES, sigma=a.sigma, target=a.steps,
              cosine_steps=a.cosine_steps, model_parameters=report["model_parameters"])
     elif a.lozo_sigma_wide_from:

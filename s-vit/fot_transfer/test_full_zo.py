@@ -18,6 +18,7 @@ from . import full_zo as zo
 from . import full_zo_study as study
 from . import lozo_followup, lozo_lr, lozo_scope, lozo_scope_probe, lozo_sigma_batch, lozo_sweep
 from .data import CifarData
+from .lozo_momentum import LowRankMomentum, factor_shape
 
 
 def nine_blocks():
@@ -193,6 +194,86 @@ class DirectionTests(unittest.TestCase):
                     direction = (a-b)/(2*sigma)
                     self.assertFalse(torch.equal(value, ops.params[k]), (method, step, k))
                     torch.testing.assert_close(ops.params[k], value-lr*c*direction, rtol=0, atol=1e-14)
+
+    def test_low_rank_momentum_matches_dense_window_and_probe_center(self):
+        sigma, beta = .002, .9
+        for case in ("momentum", "nesterov"):
+            ops = AccuracyPlainOps(self.params)
+            sampler = zo.Directions("lozo", 5, 2, 3)
+            state = LowRankMomentum(case, beta)
+            for step in range(1, 8):
+                lr = 1e-4/step
+                before = ops.params
+                if step in (1, 3, 6):
+                    dense = {k: torch.zeros_like(p) for k, p in before.items()}
+                directions = zo.Directions("lozo", 5, 2, 3).sample(before, step)
+                snapshots = []
+
+                def trace(spec, active, images, zero):
+                    self.assertIs(images, self.x)
+                    self.assertFalse(torch.is_grad_enabled())
+                    snapshots.append(active.params)
+                    return forward(spec, active, images, zero)
+
+                with patch.object(zo, "forward", side_effect=trace):
+                    a, b, c = zo.update(self.spec, ops, self.x, self.y, self.zero,
+                                        sampler, step, sigma, lr, momentum=state)
+                self.assertEqual(len(snapshots), 2)
+                self.assertEqual(c, (a-b)/(2*sigma*2))
+                for key, p in before.items():
+                    center = p if case == "momentum" else p-lr*beta*dense[key]
+                    for snapshot, sign in zip(snapshots, (1, -1)):
+                        torch.testing.assert_close(snapshot[key], center+sign*sigma*directions[key],
+                                                   rtol=0, atol=1e-14)
+                    dense[key] = beta*dense[key]+(1-beta)*c*directions[key]
+                    torch.testing.assert_close(ops.params[key], p-lr*dense[key], rtol=0, atol=1e-14)
+                    self.assertEqual(state.buffers[key].shape, factor_shape(p, 2))
+                length = torch.cat([(ops.params[k]-p).flatten() for k, p in before.items()]).norm()
+                self.assertAlmostEqual(state.update_l2, length.item(), places=14)
+                raw = torch.cat([z.flatten() for z in directions.values()]).norm()
+                self.assertAlmostEqual(state.raw_update_l2, raw.item()*abs(lr*c), places=14)
+
+    def test_momentum_restore_across_production_refresh_and_failed_probe(self):
+        # A cheap linear classifier exercises actual step 99 -> 100 -> 101.
+        params = {"w": self.x.new_zeros(3, 7), "b": self.x.new_zeros(3)}
+        ops = AccuracyPlainOps(params)
+        sampler = zo.Directions("lozo", 17, 4, 100)
+        state = LowRankMomentum("nesterov", .9)
+        def train(ops, sampler, state, step):
+            return zo.update({}, ops, self.x, self.y[:1], self.zero, sampler, step, .002,
+                             1e-4, momentum=state)
+        def logits(spec, ops, x, zero):
+            return (ops.params["w"].sum(1) + ops.params["b"])[None]
+
+        with patch.object(zo, "forward", side_effect=logits):
+            for step in range(1, 102):
+                if step in (99, 100, 101):
+                    replay = LowRankMomentum("nesterov", .9)
+                    fresh = zo.Directions("lozo", 17, 4, 100)
+                    replay.restore(state.state_dict(), ops.params, fresh, step-1)
+                    other = AccuracyPlainOps(ops.params)
+                    result = train(other, fresh, replay, step)
+                losses = train(ops, sampler, state, step)
+                if step in (99, 100, 101):
+                    self.assertEqual(losses, result)
+                    self.assertEqual(state.refresh, 1 if step < 100 else 100)
+                    torch.testing.assert_close(ops.params, other.params, rtol=0, atol=0)
+                    torch.testing.assert_close(state.buffers, replay.buffers, rtol=0, atol=0)
+                if step == 100:
+                    self.assertAlmostEqual(state.update_l2, .1*state.raw_update_l2, places=14)
+        saved = state.state_dict()
+        before = ops.params
+        with patch.object(zo, "forward", side_effect=[self.x.new_zeros(1, 3), ArithmeticError("minus")]):
+            with self.assertRaisesRegex(ArithmeticError, "minus"):
+                train(ops, sampler, state, 102)
+        self.assertIs(ops.params, before)
+        self.assertEqual(state.step, 101)
+        torch.testing.assert_close(state.buffers, saved["buffers"], rtol=0, atol=0)
+        for bad in (None, dict(saved, refresh=1), dict(saved, step=102),
+                    dict(saved, buffers=dict(saved["buffers"], w=self.x.new_empty(3, 7))),
+                    dict(saved, buffers=dict(saved["buffers"], b=self.x.new_full((3,), float("nan"))))):
+            with self.assertRaisesRegex(ValueError, "momentum"):
+                state.restore(bad, before, sampler, 101)
 
     def test_directional_derivative_and_descent_on_linear_logits(self):
         # A differentiable two-logit oracle has an analytic derivative at w=0.
@@ -588,6 +669,53 @@ class PanelTests(unittest.TestCase):
         resumed["runs"][-1]["observations"][-1]["cumulative"]["train_blocks"] += 1
         with self.assertRaisesRegex(ValueError, "block budget"):
             study.summary(resumed)
+
+    def test_paired_momentum_budget_and_exact_midwindow_resume(self):
+        flags, _ = self.followup_args()
+        flags[-2] = "--lozo-momentum-from"
+        with self.assertRaisesRegex(ValueError, "cosine horizon"):
+            self.exercise("bad", *flags, "--cosine-steps", "10")
+        with patch.object(zo, "forward", wraps=forward) as calls:
+            report = self.exercise("momentum", *flags)
+        self.assertEqual(calls.call_count, 2*2*4*2)
+        groups = report["summary"]["groups"]
+        self.assertEqual([g["case"] for g in groups], ["full", "momentum", "nesterov"])
+        self.assertEqual(report["runs"][0]["source_case"], "s0.002-b4")
+        for g in groups:
+            self.assertEqual(g["final"]["queries"], 8)
+            self.assertEqual(g["final"]["samples"], 16)
+            self.assertGreater(g["displacement_l2"], 0)
+        for g in groups[1:]:
+            self.assertGreater(g["mean_update_l2"], 0)
+            self.assertGreater(g["mean_raw_update_l2"], 0)
+
+        def interrupt(*args, **kwargs):
+            if args[6] == 3 and kwargs["momentum"].lookahead:
+                raise KeyboardInterrupt
+            return zo.update(*args, **kwargs)
+
+        with patch.object(study, "update", side_effect=interrupt), self.assertRaises(KeyboardInterrupt):
+            self.exercise("paused", *flags)
+        partial = json.loads((self.root / "paused/report.json").read_text())
+        self.assertIsNone(study.summary(partial)["selected_case"])
+        resumed = self.exercise("paused", *flags, "--resume")
+        self.assertEqual(report["summary"], resumed["summary"])
+        for a, b in zip(report["runs"], resumed["runs"]):
+            if a.get("source_case"):
+                self.assertEqual(a, b)
+                continue
+            end = a["observations"][-1]
+            first = torch.load(self.root / "momentum" / end["checkpoint"], weights_only=True)
+            second = torch.load(self.root / "paused" / b["observations"][-1]["checkpoint"], weights_only=True)
+            torch.testing.assert_close(first["parameters"], second["parameters"], rtol=0, atol=0)
+            torch.testing.assert_close(first["momentum"], second["momentum"], rtol=0, atol=0)
+            self.assertEqual(sum(v.numel() for v in first["momentum"]["buffers"].values()),
+                             report["momentum_elements"])
+        with patch.object(study, "update", side_effect=ArithmeticError("range")), self.assertRaises(SystemExit):
+            self.exercise("failed", *flags)
+        failed = json.loads((self.root / "failed/report.json").read_text())
+        self.assertIsNone(failed["summary"]["selected_case"])
+        self.assertEqual(len(failed["summary"]["groups"]), 1)
 
     def test_wide_sigma_pairing_failures_and_reference(self):
         flags, _ = self.followup_args()

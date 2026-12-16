@@ -42,12 +42,15 @@ class Directions:
                 bases[key] = q * torch.where(r.diagonal() < 0, -1., 1.)
         self.bases, self.refresh = bases, index
 
-    @torch.no_grad()
-    def sample(self, params, step, active=None):
+    def refresh_step(self, step):
         if step < 1:
             raise ValueError("steps start at one")
         # Match the upstream refresh schedule: first step, then exact multiples.
-        index = max(1, step // self.interval * self.interval)
+        return max(1, step // self.interval * self.interval)
+
+    @torch.no_grad()
+    def sample(self, params, step, active=None, *, factors=None):
+        index = self.refresh_step(step)
         if self.method != "mezo" and self.refresh != index:
             self._refresh(params, index)
         rng = self._rng(next(iter(params.values())).device, "direction", step)
@@ -64,6 +67,9 @@ class Directions:
             # tensors then get the exact same direction as in the full-model control.
             if active is not None and key not in active:
                 continue
+            if factors is not None:
+                # Keep the exact draw before lifting, without consuming more RNG.
+                factors[key] = z
             if key in self.bases:
                 basis = self.bases[key]
                 z = z @ basis.T if self.method == "lozo" else basis @ z
@@ -72,13 +78,20 @@ class Directions:
 
 
 @torch.no_grad()
-def update(spec, ops, x, y, zero_prompt, sampler, step, sigma, lr, *, phase=None):
+def update(spec, ops, x, y, zero_prompt, sampler, step, sigma, lr, *, phase=None, momentum=None):
     """On failure leave the unperturbed model intact. No RNG replay within a step."""
     if not (0 < sigma < math.inf and 0 < lr < math.inf):
         raise ValueError("sigma and lr must be finite and positive")
-    center = ops.params
+    original = center = ops.params
+    if momentum is not None and (phase is not None or sampler.method != "lozo"):
+        raise ValueError("low-rank momentum requires full-model LOZO")
     if phase is None:
-        z = sampler.sample(center, step)
+        if momentum is None:
+            z = sampler.sample(center, step)
+        else:
+            factors = {}
+            z = sampler.sample(original, step, factors=factors)
+            center = momentum.probe_center(original, sampler, step, lr)
         def logits():
             return forward(spec, ops, x, zero_prompt)
     else:
@@ -105,7 +118,7 @@ def update(spec, ops, x, y, zero_prompt, sampler, step, sigma, lr, *, phase=None
         ops.params = shifted(-sigma)
         minus = F.cross_entropy(logits(), y)
     finally:
-        ops.params = center
+        ops.params = original
 
     plus, minus = torch.stack((plus, minus)).tolist()
     # The reference LOZO uses the same 1/r scalar on matrices and vectors.
@@ -113,8 +126,11 @@ def update(spec, ops, x, y, zero_prompt, sampler, step, sigma, lr, *, phase=None
     coefficient = (plus - minus) / (2 * sigma * divisor)
     if not math.isfinite(coefficient):
         raise ArithmeticError("nonfinite ZO coefficient")
-    new_params = shifted(-lr * coefficient)
-    if not torch.isfinite(torch.stack([new_params[k].abs().amax() for k in z])).all():
-        raise ArithmeticError("nonfinite updated model")
-    ops.params = new_params
+    if momentum is not None:
+        ops.params = momentum.apply(original, sampler, step, lr, coefficient, factors, z)
+    else:
+        new_params = shifted(-lr * coefficient)
+        if not torch.isfinite(torch.stack([new_params[k].abs().amax() for k in z])).all():
+            raise ArithmeticError("nonfinite updated model")
+        ops.params = new_params
     return plus, minus, coefficient

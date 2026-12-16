@@ -4,6 +4,8 @@
 
 复用已保存的全参数快照，检查不同批次的损失差和真实方向导数，见 [LOZO 跨批次信号和梯度诊断](LOZO_SIGNAL.md)。
 
+在同样的两次训练前向预算下对比原 LOZO、低秩 Momentum 和 Nesterov，见 [LOZO 动量实验](LOZO_MOMENTUM.md)。
+
 使用同一个蒸馏 ViTLite、相同的初始分类头和训练顺序，比较 MeZO、LOZO、Subspace-MeZO。先验证明文效果，再评估三方全参数更新开销。训练不读取官方测试集。原 FoT、ZO-Muon 和三方入口均保持原样。
 
 ## 服务器运行
