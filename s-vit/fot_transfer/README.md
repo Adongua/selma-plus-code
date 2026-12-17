@@ -2,6 +2,8 @@
 
 本目录独立于 `training/`、`fot_image/` 的已有训练方案。目标是在相同的预训练 λ=0.5 hAttention ViT、公开校准头、数据和任务条件下，比较无提示、原 FoT、MAE-CNN + 零阶、MAE-CNN + 一阶 Adam。三方开销和准确率并非本实验范围；当前仅实现明文。
 
+标准 ViT-B/16 的独立对照见 [ImageNet-21K 冻结骨干与零阶分类头](VIT21K.md)。
+
 ## 数据与可比性
 
 - 输入官方 CIFAR-10 Python 归档（`cifar-10-python.tar.gz`），验证标准 MD5 `c58f30108f718f92721af3b95e74349a`。加载器在校验后用 Python pickle 读取固定成员，并不解压路径；**只应使用可信来源的官方归档**。MD5 用于检测意外损坏，不是抗攻击的真实性证明。报告另记录归档 SHA-256。

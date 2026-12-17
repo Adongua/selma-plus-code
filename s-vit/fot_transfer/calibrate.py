@@ -30,6 +30,30 @@ def extract_features(spec,params,data,device,batch_size,allow_gelu,label):
     return torch.cat(xrows),torch.cat(yrows),ops.range_report()
 
 
+def fit_public_head(train_x,train_y,val_x,val_y,a):
+    """Same CPU float64 linear probe and validation CE selection for both backbones."""
+    generator=torch.Generator().manual_seed(a.seed)
+    weight=torch.nn.Parameter(torch.randn(10,train_x.shape[1],generator=generator,dtype=torch.float64)*.01)
+    bias=torch.nn.Parameter(torch.zeros(10,dtype=torch.float64))
+    optim=torch.optim.Adam([weight,bias],lr=a.lr)
+    best=None; rows=[]
+    for epoch in range(1,a.epochs+1):
+        order=torch.randperm(len(train_y),generator=generator)
+        for ids in order.split(a.train_batch_size):
+            optim.zero_grad(set_to_none=True)
+            loss=F.cross_entropy(F.linear(train_x[ids],weight,bias),train_y[ids])
+            loss.backward(); optim.step()
+            if not torch.isfinite(weight).all() or not torch.isfinite(bias).all(): raise ArithmeticError('nonfinite classifier parameters')
+        with torch.no_grad():
+            logits=F.linear(val_x,weight,bias)
+            row={'epoch':epoch,'loss':F.cross_entropy(logits,val_y).item(),
+                 'top1':(logits.argmax(-1)==val_y).double().mean().item(),'samples':len(val_y)}
+        rows.append(row); emit('head_epoch',**row)
+        if best is None or row['loss']<best['loss']:
+            best={**row,'weight':weight.detach().clone(),'bias':bias.detach().clone()}
+    return best,rows
+
+
 def main():
     p=argparse.ArgumentParser(description=__doc__)
     for name in ('archive','splits','checkpoint','fixed-student','mpcvit-root','output'): p.add_argument('--'+name,required=True)
@@ -48,25 +72,7 @@ def main():
     emit('feature_extraction_started',public=len(data['public']),validation=len(data['val']))
     train_x,train_y,train_audit=extract_features(spec,params,data['public'],device,a.feature_batch_size,a.allow_plaintext_gelu_out_of_range,'public')
     val_x,val_y,val_audit=extract_features(spec,params,data['val'],device,a.feature_batch_size,a.allow_plaintext_gelu_out_of_range,'validation')
-    generator=torch.Generator().manual_seed(a.seed)
-    weight=torch.nn.Parameter(torch.randn(10,spec['dim'],generator=generator,dtype=torch.float64)*.01)
-    bias=torch.nn.Parameter(torch.zeros(10,dtype=torch.float64))
-    optim=torch.optim.Adam([weight,bias],lr=a.lr)
-    best=None; rows=[]
-    for epoch in range(1,a.epochs+1):
-        order=torch.randperm(len(train_y),generator=generator)
-        for ids in order.split(a.train_batch_size):
-            optim.zero_grad(set_to_none=True)
-            loss=F.cross_entropy(F.linear(train_x[ids],weight,bias),train_y[ids])
-            loss.backward(); optim.step()
-            if not torch.isfinite(weight).all() or not torch.isfinite(bias).all(): raise ArithmeticError('nonfinite classifier parameters')
-        with torch.no_grad():
-            logits=F.linear(val_x,weight,bias)
-            row={'epoch':epoch,'loss':F.cross_entropy(logits,val_y).item(),
-                 'top1':(logits.argmax(-1)==val_y).double().mean().item(),'samples':len(val_y)}
-        rows.append(row); emit('head_epoch',**row)
-        if best is None or row['loss']<best['loss']:
-            best={**row,'weight':weight.detach().clone(),'bias':bias.detach().clone()}
+    best,rows=fit_public_head(train_x,train_y,val_x,val_y,a)
     artifact={'format':'cifar10_public_head_v1','weight':best['weight'],'bias':best['bias'],
               'fixed_student_sha256':file_sha256(a.fixed_student),'source_checkpoint_sha256':file_sha256(a.checkpoint),
               'archive_sha256':archive['archive_sha256'],'split_sha256':file_sha256(a.splits),
