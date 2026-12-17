@@ -47,6 +47,48 @@ class ImageNetTests(unittest.TestCase):
             self.assertEqual(calls, [*names, names[1]])
             self.assertEqual([len(list((root/'train'/c).glob('*.JPEG'))) for c in ('n00000001', 'n00000002')], [60, 60])
             self.assertNotIn('secret', (root/'subset-download.json').read_text())
+
+    def test_offline_subset(self):
+        counts = {'n00000001': 36, 'n00000002': 60}
+        with tempfile.TemporaryDirectory() as tmp, patch.object(data, 'taxonomy', return_value=counts), \
+                patch('builtins.print'):
+            root = Path(tmp)
+            state = dict(repo=data.REPO, revision='pinned', per_class=60, done=['first'])
+            data.write_json(root/'subset-download.json', state)
+            for c, count in counts.items():
+                directory = root/'train'/c
+                directory.mkdir(parents=True)
+                for i in range(count):
+                    Image.new('RGB', (8, 8), (i, 0, 0)).save(directory/f'{i}.JPEG')
+            with self.assertRaisesRegex(ValueError, 'n00000001'):
+                data.prepare_subset(root, root/'full')
+            self.assertFalse((root/'full').exists())
+            splits = root/'splits'
+            data.prepare_subset(root, splits, 36)
+            data.prepare_subset(root, root/'repeat', 36)
+            self.assertEqual((splits/'manifest.json').read_bytes(), (root/'repeat/manifest.json').read_bytes())
+            self.assertEqual(json.loads((root/'subset-download.json').read_text()), state)
+            self.assertEqual(len(list((root/'train').glob('*/*.JPEG'))), 96)
+            public, val = [data.read_split(splits, k) for k in ('public', 'val')]
+            self.assertTrue(set(public).isdisjoint(val))
+            for rows, n in ((public, 30), (val, 6)):
+                self.assertEqual([label for _, label in rows], [0]*n + [1]*n)
+            with self.assertRaises(FileExistsError):
+                data.prepare_subset(root, splits, 36)
+            damaged = root/'train'/public[0][0]
+            damaged.write_bytes(b'incomplete')
+            with self.assertRaisesRegex(ValueError, 'got 35'):
+                data.prepare_subset(root, root/'short', 36)
+            self.assertFalse((root/'short').exists())
+            for i in range(36, 60):
+                Image.new('RGB', (8, 8)).save(damaged.parent/f'{i}.JPEG')
+            data.prepare_subset(root, root/'spares', 36)
+            for k in ('public', 'val'):
+                self.assertNotIn(public[0], data.read_split(root/'spares', k))
+            Image.new('RGB', (8, 8)).save(damaged)
+            data.prepare_subset(root, root/'full')
+            self.assertEqual([len(data.read_split(root/'full', k)) for k in ('public', 'val')], [100, 20])
+
     def test_official_counts(self):
         counts = data.taxonomy()
         self.assertEqual((len(counts), sum(counts.values())), (1000, 1281167))

@@ -1,5 +1,22 @@
 # ViT-B/16 在 ImageNet-1K 上搜索和蒸馏异构注意力
 
+## 直接使用已下载的图片，每类取 36 张
+
+如果 `subset-download` 已在全部 1,000 个类别中各保存至少 36 张图，可以停止下载。保留原数据目录和 `subset-download.json`，为清单和训练结果另设目录。每次换终端重新执行三条 `export`。已生成清单时跳过 `subset-prepare`。
+
+```bash
+export IMAGENET_ROOT="$HOME/home/datasets/imagenet-1k-subset-60-v1"
+export IMAGENET_SPLITS="$HOME/home/tmp/imagenet-1k-subset-36-splits-v1"
+export HATTN_IN_OUT="$HOME/home/tmp/hattn-b16-imagenet-subset-36-v1"
+bash s-vit/hattention/run_imagenet.sh subset-prepare --per-class 36
+CUDA_VISIBLE_DEVICES=0 bash s-vit/hattention/run_imagenet.sh smoke
+bash s-vit/hattention/run_imagenet.sh status smoke
+```
+
+划分全程离线。脚本按类别对现有的 `.JPEG` 文件排序，以固定种子 20261109 分别打乱，取前 36 张能解码的图片。每检查 100 类报告一次进度。某类有效图片不足时会报告类别并停止，保留原图和下载状态，整份清单通过后才会写入目标目录。多余图片留在原处。
+
+每类 30 张用于教师分类头、搜索和蒸馏，共 30,000 张。每类另留 6 张用于内部验证，共 6,000 张。正式训练从中取每类 5 张选择模型，审计覆盖全部 6,000 张，包含选模型用的图片。该结果仅用于内部验证。看到 `smoke_only` 和 `failures {}` 后，可用同一组环境变量执行下文的 `teacher` 等正式阶段。
+
 ## 磁盘空间受限时使用子集
 
 子集下载按固定版本的上游分片顺序，每类保留最先遇到的 60 张，共 60,000 张。随后按种子 20261109 随机划分为每类 50 张公开训练图和 10 张内部验证图。这是按类别平衡的顺序截取，不是从完整训练集随机抽样。官方验证集和三方预留图片不包含在子集中。每个分片下载后转换并释放，进程中断时重新运行命令。下载前检查磁盘余量低于 15 GiB 时停止，单个分片的下载和并发使用磁盘仍可能降低余量，请监控磁盘。

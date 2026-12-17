@@ -1,5 +1,6 @@
 """ILSVRC2012 train only. Keep the official validation images out of model selection."""
 import argparse
+from collections import Counter
 import io
 import json
 from pathlib import Path
@@ -19,6 +20,10 @@ DEVKIT = (Path(__file__).resolve().parents[2] / 'CrypTen-main/examples/mpc_image
 DEVKIT_SHA256 = 'b59243268c0d266621fd587d2018f69e906fb22875aca0e295b48cafaa927953'
 REPO = 'ILSVRC/imagenet-1k'
 SIZES = dict(public=230610, val=128117, party0=307480, party1=307480, party2=307480)
+SUBSETS = {
+    60: ('imagenet1k_subset_v1', dict(public=50, val=10)),
+    36: ('imagenet1k_subset36_v1', dict(public=30, val=6)),
+}
 SEED = 20261109
 PREPROCESS = 'RGB shorter=256 bilinear center=224 mean=std=0.5 v1'
 
@@ -199,28 +204,55 @@ def download_subset(root):
     print(json.dumps(dict(event='subset_complete', images=sum(counts.values()), shards=len(state['done']))), flush=True)
 
 
-def prepare_subset(root, manifest):
+def prepare_subset(root, manifest, per_class=60):
+    fmt, quotas = SUBSETS[per_class]
     classes = list(taxonomy())
     if manifest.exists():
         raise FileExistsError(f'split directory already exists: {manifest}')
     state = json.loads((root/'subset-download.json').read_text())
     if state.get('repo') != REPO or state.get('per_class') != 60:
         raise ValueError('invalid subset download state')
+    # The downloader caps each class at 60 even when preparing a smaller split.
+    counts = []
+    skipped = 0
     manifest.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=manifest.parent) as stage:
         stage = Path(stage)
         with (stage/'public.txt').open('w') as public, (stage/'val.txt').open('w') as val:
             for c in classes:
                 names = sorted((root/'train'/c).glob('*.JPEG'))
-                if len(names) != 60:
-                    raise ValueError(f'{c}: expected 60 images, got {len(names)}')
+                counts.append(len(names))
+                if not per_class <= len(names) <= state['per_class']:
+                    raise ValueError(f'{c}: expected {per_class} to 60 images, got {len(names)}')
                 random.Random(f'{SEED}/{c}').shuffle(names)
-                for i, name in enumerate(names):
-                    (public if i < 50 else val).write(f'{c}/{name.name}\n')
+                used = 0
+                for name in names:
+                    if per_class == 36:
+                        try:
+                            with Image.open(name) as image:
+                                image.load()
+                        except (OSError, ValueError, SyntaxError) as exc:
+                            skipped += 1
+                            print(f'Skipping unreadable image {name}: {exc}', flush=True)
+                            continue
+                    (public if used < quotas['public'] else val).write(f'{c}/{name.name}\n')
+                    used += 1
+                    if used == per_class:
+                        break
+                if used < per_class:
+                    raise ValueError(f'{c}: need {per_class} readable images, got {used}')
+                if per_class == 36 and len(counts) % 100 == 0:
+                    print(json.dumps(dict(event='subset_checked', classes=len(counts),
+                                          total=len(classes), skipped=skipped)), flush=True)
         hashes = {k: digest(stage/(k+'.txt')) for k in ('public', 'val')}
-        desc = dict(format='imagenet1k_subset_v1', sizes=dict(public=50000, val=10000), sha256=hashes,
+        sizes = {k: n * len(classes) for k, n in quotas.items()}
+        desc = dict(format=fmt, sizes=sizes, sha256=hashes,
                     seed=SEED, devkit_sha256=DEVKIT_SHA256, official_val_read=False,
                     source_revision=state['revision'], selection='first 60 per class in upstream shard order')
+        if per_class == 36:
+            desc.update(selection='seeded shuffle of available files per class, first 36 readable',
+                        available=sum(counts), minimum=min(counts), maximum=max(counts),
+                        unused=sum(counts)-sum(sizes.values()), skipped_unreadable=skipped)
         write_json(stage/'manifest.json', desc)
         stage.rename(manifest)
     print(json.dumps(desc), flush=True)
@@ -288,13 +320,18 @@ def read_split(manifest, name):
         raise ValueError('only public and internal validation splits may be read here')
     desc = json.loads((manifest / 'manifest.json').read_text())
     path = manifest / (name+'.txt')
-    valid_sizes = (desc['format'] == 'imagenet1k_train_v1' and desc['sizes'] == SIZES) or (
-        desc['format'] == 'imagenet1k_subset_v1' and desc['sizes'] == {'public': 50000, 'val': 10000})
-    if (not valid_sizes or desc['devkit_sha256'] != DEVKIT_SHA256
+    classes = {s: i for i, s in enumerate(taxonomy())}
+    quotas = dict(SUBSETS.values()).get(desc['format'])
+    if quotas:
+        expected = {k: n * len(classes) for k, n in quotas.items()}
+    elif desc['format'] == 'imagenet1k_train_v1':
+        expected = SIZES
+    else:
+        raise ValueError('unknown split format')
+    if (desc['sizes'] != expected or desc['devkit_sha256'] != DEVKIT_SHA256
             or desc['seed'] != SEED or digest(path) != desc['sha256'][name]):
         raise ValueError('split manifest mismatch')
     lines = path.read_text().splitlines()
-    classes = {s: i for i, s in enumerate(taxonomy())}
     if len(set(lines)) != desc['sizes'][name] or len(lines) != desc['sizes'][name]:
         raise ValueError('invalid split size or repeated path')
     result = []
@@ -303,6 +340,8 @@ def read_split(manifest, name):
         if prefix not in classes or image in ('', '.', '..'):
             raise ValueError('invalid ImageNet path')
         result.append((path, classes[prefix]))
+    if quotas and Counter(label for _, label in result) != dict.fromkeys(classes.values(), quotas[name]):
+        raise ValueError('unbalanced subset')
     return result
 
 
@@ -357,7 +396,11 @@ def main():
     ap.add_argument('stage', choices=['download', 'prepare', 'subset-download', 'subset-prepare'])
     ap.add_argument('--root', type=Path, required=True)
     ap.add_argument('--manifest', type=Path, required=True)
+    ap.add_argument('--per-class', type=int, choices=SUBSETS,
+                    help='subset-prepare only: 36 (30+6) or 60 (50+10, default)')
     a = ap.parse_args()
+    if a.per_class is not None and a.stage != 'subset-prepare':
+        ap.error('--per-class is only valid for subset-prepare')
     if a.stage == 'download':
         download(a.root)
     elif a.stage == 'prepare':
@@ -365,7 +408,7 @@ def main():
     elif a.stage == 'subset-download':
         download_subset(a.root)
     else:
-        prepare_subset(a.root, a.manifest)
+        prepare_subset(a.root, a.manifest, a.per_class or 60)
 
 
 if __name__ == '__main__':
