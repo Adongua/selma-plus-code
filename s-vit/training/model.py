@@ -1,4 +1,4 @@
-"""One shared forward for plaintext and secret-weight ViTLite. Patch-additive prompts."""
+"""Shared plaintext and secret-weight ViT-Lite / ViT-B forward with patch-additive prompts."""
 import torch
 import torch.nn.functional as F
 from hattention.reference import grouped_hattention
@@ -149,8 +149,11 @@ def forward_blocks(spec, ops, x, start, stop):
         y = ops.attention(q, k, v, block, spec).transpose(1, 2).reshape(x.shape)
         x = x + ops.linear(y, key+'.proj')
         ops.check(x, 64, key+'.norm_input')
-        x = ops.norm(x, key+'.norm', block['norm_eps'])
-        y = ops.linear(x, key+'.fc1')
+        # MPCViT-Lite uses the normalized skip. Google ViT uses a pre-LN FFN.
+        normalized = ops.norm(x, key+'.norm', block['norm_eps'])
+        if not spec.get('pre_ln_ffn', False):
+            x = normalized
+        y = ops.linear(normalized, key+'.fc1')
         ops.check(y, 12, key+'.gelu_input')
         x = x + ops.linear(ops.gelu(y), key+'.fc2')
         if trace:

@@ -1,5 +1,7 @@
 # hAttention
 
+For Google ImageNet-21K ViT-B/16, see [public distillation and three-party checks](VIT21K.md).
+
 ## Distill exported layer-search students
 
 `python -m hattention.distill_fixed` accepts the original fixed export,
