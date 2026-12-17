@@ -1,6 +1,7 @@
 # hAttention
 
-For Google ImageNet-21K ViT-B/16, see [public distillation and three-party checks](VIT21K.md).
+For Google ImageNet-21K ViT-B/16, use [ImageNet-1K search, distillation and three-party checks](IMAGENET.md).
+The earlier [CIFAR-10 distillation experiment](VIT21K.md) has a separate entry point and output directory.
 
 ## Distill exported layer-search students
 

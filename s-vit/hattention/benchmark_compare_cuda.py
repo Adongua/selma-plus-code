@@ -114,7 +114,17 @@ def _worker(rank, rendezvous, options):
         base = CudaRing3(device=device, reveal_mode="p2p")
         wide = CudaRing3Wide(base)
         fixed = FixedPointProfile(input_bound=options["input_bound"])
-        rsa_profile = RSAProfile()
+        if options.get("wide_hybrid"):
+            from .hybrid_wide_range import prepare_wide_hybrid, secure_wide_hybrid
+            from .rsa_wide_range import WideRSAProfile
+            rsa_profile = WideRSAProfile()
+            prepare = prepare_wide_hybrid
+            execute = secure_wide_hybrid
+        else:
+            rsa_profile = RSAProfile()
+            def prepare(base, wide, shape, paths, rho):
+                return prepare_hybrid(base, wide, shape, paths, rho, fixed, rsa_profile)
+            execute = secure_hybrid
         shape = tuple(options["shape"])
         hybrid = tuple(options["head_types"])
         rho = shape[-1] ** -0.5
@@ -183,9 +193,9 @@ def _worker(rank, rendezvous, options):
                 else:
                     crypten.cfg.encoder.precision_bits = 17
                     shares = tuple(item.share.data for item in encrypted)
-                    material, offline = _ring_measure(device, base, lambda: prepare_hybrid(
-                        base, wide, shape, head_types[method], rho, fixed, rsa_profile))
-                    output, online = _ring_measure(device, base, lambda: secure_hybrid(
+                    material, offline = _ring_measure(device, base, lambda: prepare(
+                        base, wide, shape, head_types[method], rho))
+                    output, online = _ring_measure(device, base, lambda: execute(
                         base, wide, *shares, material, patch_grid=grid,
                         has_cls_token=options["has_cls_token"]))
                     opened, reconstruction = _ring_measure(device, base, lambda: base.reveal(output))
@@ -285,7 +295,10 @@ def main():
                         help="write report and exit successfully even when correctness fails")
     parser.add_argument("--profile-hybrid", action="store_true",
                         help="run a separate synchronized hybrid stage diagnostic with fresh preprocessing")
+    parser.add_argument("--wide-hybrid", action="store_true")
     args = parser.parse_args()
+    if args.wide_hybrid and (args.profile_hybrid or args.methods != ["hybrid"] or args.input_bound != 16):
+        parser.error("wide calibration needs --methods hybrid --input-bound 16 without profiling")
     if len(set(args.methods)) != len(args.methods):
         parser.error("methods must not contain duplicates")
     if args.profile_hybrid and "hybrid" not in args.methods:

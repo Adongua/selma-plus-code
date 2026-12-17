@@ -10,8 +10,9 @@ from .rsa_wide_range import WideRSAProfile, prepare_wide_rsa, wide_rsa
 
 def prepare_wide_hybrid(base, wide, shape, head_types, rho=None):
     shape = tuple(int(x) for x in shape)
-    if len(shape) != 4 or min(shape) < 1 or shape[2] > 257 or shape[3] > 16:
-        raise ValueError("wide hybrid requires positive B,H,N,D with N<=257 and D<=16")
+    if (len(shape) != 4 or min(shape) < 1 or
+            not ((shape[2] <= 257 and shape[3] <= 16) or shape[2:] == (197, 64))):
+        raise ValueError("expected positive B,H with N<=257,D<=16 or ViT-B/16 N=197,D=64")
     if wide.base is not base:
         raise ValueError("wide runtime must share the base runtime")
     paths = normalize_head_types(head_types, shape[1])

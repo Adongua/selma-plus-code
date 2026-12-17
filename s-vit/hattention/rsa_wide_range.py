@@ -24,6 +24,10 @@ class WideRSAProfile:
     iterations: int = 32
     reciprocal_bits: int = 24
 
+    @property
+    def effective_epsilon(self):
+        return round(self.epsilon * 2**17) / 2**17
+
     def __post_init__(self):
         if (not math.isfinite(self.epsilon) or not math.isfinite(self.radius) or
                 self.epsilon <= 0 or self.radius <= 0 or

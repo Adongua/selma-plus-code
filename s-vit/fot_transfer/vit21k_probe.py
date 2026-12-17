@@ -17,7 +17,7 @@ CHECKPOINT_URL = "https://storage.googleapis.com/vit_models/imagenet21k/ViT-B_16
 CHECKPOINT_SHA256 = "ac7478131e1b77e5c2f0225849730bd19ee89cfffe600c2dfd2272b34a50a43d"
 
 
-def load_vit(path, device):
+def load_vit(path, device, *, num_classes=10):
     if digest(path) != CHECKPOINT_SHA256:
         raise ValueError(f"Expected Google ImageNet-21K ViT-B_16.npz from {CHECKPOINT_URL}")
     # The vendored code imports models.configs by its top-level name.
@@ -29,7 +29,7 @@ def load_vit(path, device):
     if Path(modeling.__file__).resolve().parent != VIT_ROOT / "models":
         raise ImportError("Expected the ZO-Muon/vit/models implementation")
     model = modeling.VisionTransformer(modeling.CONFIGS["ViT-B_16"], img_size=224,
-                                       zero_head=True, num_classes=10)
+                                       zero_head=True, num_classes=num_classes)
     with np.load(path, allow_pickle=False) as weights:
         model.load_from(weights)
     return model.eval().requires_grad_(False).to(device)

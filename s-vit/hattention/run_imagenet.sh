@@ -1,0 +1,88 @@
+#!/usr/bin/env bash
+# Separate from run_vit21k.sh (CIFAR-10). Never bootstrap an ImageNet run from a CIFAR head.
+set -euo pipefail
+umask 077
+repo=$(cd "$(dirname "$0")/../.." && pwd)
+base="${VIT21K_BASE:-$HOME/home}"
+data="${IMAGENET_ROOT:-$base/datasets/imagenet-1k}"
+splits="${IMAGENET_SPLITS:-$base/tmp/imagenet-1k-splits-v1}"
+out="${HATTN_IN_OUT:-$base/tmp/hattn-b16-imagenet-v1}"
+weights="${VIT21K_CHECKPOINT:-$base/models/ViT-B_16.npz}"
+device="${VIT21K_DEVICE:-cuda}"
+export PYTHONPATH="$repo/s-vit:$repo/CrypTen-main:$repo/CrypTen-main/benchmarks${PYTHONPATH:+:$PYTHONPATH}"
+export OMP_NUM_THREADS="${OMP_NUM_THREADS:-1}"
+stage="${1:-help}"
+if [[ $# -gt 0 ]]; then shift; fi
+case "$stage" in
+  weights)
+    bash "$repo/s-vit/fot_transfer/run_vit21k.sh" weights
+    ;;
+  download|prepare)
+    if [[ "$stage" == download && -d "$base/tmp/imagenet-download-deps" ]]; then
+      export PYTHONPATH="$base/tmp/imagenet-download-deps:$PYTHONPATH"
+    fi
+    python -u -m hattention.imagenet_data "$stage" --root "$data" --manifest "$splits"
+    ;;
+  costs)
+    python -u -m hattention.calibrate_group_costs --wide-hybrid --shape 1x12x197x64 \
+      --all-counts --resume --output-root "$out/costs" --table-output "$out/costs.json" "$@"
+    ;;
+  teacher|search|distill|audit|all|smoke)
+    extra=()
+    branch=train
+    if [[ "$stage" == smoke ]]; then
+      branch=smoke
+      stage=all
+      extra+=(--smoke --batch-size 4 --feature-batch 8)
+    fi
+    [[ -r "$splits/manifest.json" ]] || { echo "Missing $splits/manifest.json. Run prepare first." >&2; exit 1; }
+    if [[ ! -r "$weights" ]]; then bash "$repo/s-vit/fot_transfer/run_vit21k.sh" weights; fi
+    if [[ -n "${HATTN_COST_TABLE:-}" ]]; then
+        extra+=(--cost-table "$HATTN_COST_TABLE" --budget-seconds "${HATTN_BUDGET_SECONDS:?set an attention budget in seconds}")
+    fi
+    python -u -m hattention.distill_imagenet "$stage" --root "$data" --manifest "$splits" \
+      --output "$out/$branch" --checkpoint "$weights" --device "$device" "${extra[@]}" "$@"
+    ;;
+  block|mpc)
+    branch="${1:-train}"
+    extra=()
+    if [[ "$stage" == block ]]; then extra+=(--first-block); fi
+    python -u -m hattention.check_vit21k --student "$out/$branch" --imagenet-root "$data" \
+      --splits "$splits/manifest.json" --device "$device" --output "$out/$stage-$branch" "${extra[@]}"
+    ;;
+  status)
+    python - "$data" "$splits" "$out/${1:-train}" <<'PY'
+import json
+from pathlib import Path
+import sys
+data, splits, out = map(Path, sys.argv[1:])
+def read(path):
+    return json.loads(path.read_text()) if path.is_file() else {}
+download = read(data/'download.json')
+if download:
+    print('train shards', len(download['done']), '/', len(download['shards']), 'images', sum(download['done'].values()))
+print('splits', read(splits/'manifest.json').get('sizes', 'not prepared'))
+print('run', out)
+teacher = read(out/'teacher.json')
+if teacher:
+    print('teacher', teacher['selected'])
+for tag in ('search', 'distill'):
+    r = read(out/(tag+'.json'))
+    if not r:
+        continue
+    print(tag, r['status'], 'completed epochs', len(r['epochs']))
+    if 'initial' in r:
+        print('initial top1', r['initial']['top1'], 'CE', r['initial']['loss'])
+    for row in r['epochs']:
+        print('epoch', row['epoch'], 'training CE', row['train']['ce'], row.get('validation', ''))
+    if 'selection' in r:
+        print('structure', r['selection']['costs'], 'alpha', r['selection']['alpha'])
+report = read(out/'report.json')
+if report:
+    print(report['status'], 'selected', report['selected_epoch'], 'failures', report['audit']['failures'])
+    for key in ('val', 'val_q17_inputs_weights'):
+        print(key, {k:v for k,v in report['audit'][key].items() if k != 'sites'})
+PY
+    ;;
+  *) echo "usage: bash run_imagenet.sh weights|download|prepare|costs|smoke|teacher|search|distill|audit|all|status|block|mpc" >&2; exit 2 ;;
+esac

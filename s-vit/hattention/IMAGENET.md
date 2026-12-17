@@ -1,0 +1,93 @@
+# ViT-B/16 在 ImageNet-1K 上搜索和蒸馏异构注意力
+
+本实验从 Google ImageNet-21K 的 `ViT-B_16.npz` 开始，使用 ImageNet-1K 公开训练样本拟合 1000 类教师分类头、搜索结构并蒸馏固定学生。学生保留 12 层、每层 12 头、197 个 token 和 768 维隐藏表示。教师和学生均使用 pre-LN 残差。
+
+公开阶段允许反向传播。后续在 CIFAR-10、CIFAR-100 或 SVHN 做零阶迁移时，要为目标任务单独建立分类头、划分数据和测量微调前基线。本流程不读取这三个下游数据集。此前的 [CIFAR-10 蒸馏入口](VIT21K.md) 仍可单独复现。
+
+## 服务器准备
+
+在 [ILSVRC/imagenet-1k](https://huggingface.co/datasets/ILSVRC/imagenet-1k) 查看条款并按需要申请访问。获批后使用有该数据集读取权限的个人令牌。下载命令优先读取本机 Hugging Face 登录信息或 `HF_TOKEN`，否则在终端隐藏输入。避免将令牌写进命令、日志和 Git。
+
+在 `selma-plus` 环境执行。下载依赖单独放在临时目录，仅下载阶段加入 Python 路径。建议预留约 180 GiB 和至少 130 万个空闲 inode，并核对个人配额。数据、权重和训练产物都在仓库外。
+
+```bash
+cd "$HOME/home/selma-plus-code"
+conda activate selma-plus
+git pull --ff-only origin main
+df -h "$HOME/home"
+df -i "$HOME/home"
+python -m pip install scipy ml-collections 'pyarrow>=14'
+python -m pip install --target "$HOME/home/tmp/imagenet-download-deps" 'huggingface_hub>=0.26,<1'
+bash s-vit/hattention/run_imagenet.sh weights
+bash s-vit/hattention/run_imagenet.sh download
+bash s-vit/hattention/run_imagenet.sh prepare
+bash s-vit/hattention/run_imagenet.sh status
+```
+
+- `weights` 下载或复用 Google NPZ 并核对 SHA-256。CLIP 的 `ViT-B-16.pt` 与该模型不兼容。
+- `download` 将首次查询的仓库版本记入 `download.json`，只取 [train 分片](https://huggingface.co/datasets/ILSVRC/imagenet-1k/tree/main/data)。每次把一个 Parquet 分片中的原始图片写入 `train/<WNID>/`，记录完成状态，释放临时分片。中断后重复同一命令，跳过已完成分片。勿同时运行多个下载进程。遇到 401 或 403，请核对账户访问权限和令牌权限。
+- 如果另有按 WNID 解压的 ILSVRC2012 训练集，可直接 `export IMAGENET_ROOT=/path/to/imagenet` 并从 `prepare` 开始。路径下应有 `train/n01440764/*.JPEG` 等 1000 个类别目录。此时不需要 Hugging Face 或 PyArrow。
+- `prepare` 核对仓库中官方 devkit 的 SHA-256、各类别名称和图片数。按类别独立打乱，以最大余数法分层划分，种子为 20261109。清单记录相对文件名及清单 SHA-256，未逐张计算图片哈希。保持原始图片不变，换数据源后重新划分并另设输出目录。已有划分不会被覆盖。
+- `VIT21K_BASE` 默认为 `$HOME/home`。其下的默认位置可分别用 `VIT21K_CHECKPOINT`、`IMAGENET_ROOT`、`IMAGENET_SPLITS`、`HATTN_IN_OUT` 覆盖。
+
+| 位置 | 相对默认目录 |
+| --- | --- |
+| 预训练权重 | models/ViT-B_16.npz |
+| 数据 | datasets/imagenet-1k |
+| 数据清单 | tmp/imagenet-1k-splits-v1 |
+| 实验输出 | tmp/hattn-b16-imagenet-v1 |
+
+## 数据用途
+
+| 划分 | 张数 | 用途 |
+| --- | ---: | --- |
+| public | 230,610 | 教师分类头、校准、结构搜索、蒸馏、范围检查 |
+| val | 128,117 | 类别轮转抽取 5,000 张选择模型，最终全量审计 |
+| party0、party1、party2 | 307,480 × 3 | 可用于将来的 ImageNet-1K 实验，本阶段仅读取文件名生成清单 |
+| 官方 validation | 50,000 | 保留作最终独立评估，本流程不下载、不使用 |
+
+前三行来自 1,281,167 张官方训练图。预留三份文件清单不规定下游私有数据的划分方式。内部验证集包含用于选模型的 5,000 张，不能据此报告独立测试准确率。上述隔离仅针对本次数据划分，不保证 Google 预训练数据与 ILSVRC2012 的图片互斥。
+
+## 先试跑，再正式训练
+
+```bash
+CUDA_VISIBLE_DEVICES=0 bash s-vit/hattention/run_imagenet.sh smoke
+bash s-vit/hattention/run_imagenet.sh status smoke
+```
+
+试跑使用 64 张公开图和 32 张内部验证图，三个训练阶段各 1 轮。它只检查数据读取、权重转换、搜索、保存和审计。1000 类分类头尚未覆盖全体类别，试跑准确率没有评价意义。
+
+通过试跑后，以下单卡命令依次执行 `teacher`、`search`、`distill` 和 `audit`。也可将 `all` 替换为各阶段名依次执行。建议先检查教师分类头验证表现和搜索导出的路径，再投入长时间蒸馏。
+
+```bash
+CUDA_VISIBLE_DEVICES=0 bash s-vit/hattention/run_imagenet.sh all
+# 在另一终端查看
+bash s-vit/hattention/run_imagenet.sh status
+```
+
+- `teacher` 采用 RGB、短边双线性缩放到 256、中心裁剪 224、归一化到 [-1,1]。固定教师骨干，保存公开样本 CLS 特征，按 512 张一批训练新分类头，AdamW 学习率 0.003，无权重衰减，15 轮，按验证 CE 选头。所有阶段的图像处理保持一致。
+- `search` 用 128 张公开图拟合各头的校正参数，按重建误差及分母下限选择每层至多 6 个 RSA 头并固定位置。每层其余头共享一个 LSA/Mixer 门控参数。默认全体公开样本训练 1 轮，联合优化学生权重和门控，损失含蒸馏项、范围惩罚、门控 L1 与超预算惩罚。按预算用动态规划离散化，折叠所选路径的增益和偏置到输出投影，导出 `fixed.pt`。
+- `distill` 固定结构，在公开集训练学生 10 轮。默认 batch size 16，基础学习率 2e-5，余弦衰减，目标为标签 CE、温度 2 的 KL 蒸馏、CLS 均方误差和 GeLU 范围惩罚之和。每轮优先选验证时没有范围失败的模型，再比较 Top-1 和 CE。记录 `distill.json` 和 `best.pt`。
+- `audit` 重新加载选中的学生，在全部公开图和内部验证图上分别用 FP32 及仅输入和权重舍入 Q17 的明文前向检查。范围失败时写入 `report.json` 并退出。正式通过状态为 `plaintext_checked`，试跑为 `smoke_only`。两者均不代表真实三方推理已通过。
+- 试跑保存到 `smoke/`，正式运行保存到 `train/`。搜索和蒸馏按轮保存，可用相同配置重跑命令恢复，未完成的轮次会重新训练。参数可传 `--batch-size 8 --feature-batch 16 --workers 4` 等。除工作进程数和路径等外，各阶段参数要一致。更换超参数、预算或数据清单时使用全新的 `HATTN_IN_OUT`。
+
+## 可选的三方成本预算
+
+默认限制全模型最多 48 个 LSA 头。这个数量预算只用于结构对照，不能解释为 MPC 时间或加速比。若需要实测时间约束，可以先在目标服务器运行以下命令。此阶段不需要 ImageNet 图片。
+
+```bash
+CUDA_VISIBLE_DEVICES=0,1,2 bash s-vit/hattention/run_imagenet.sh costs
+```
+
+它对 Q17、B=1、H=12、N=197、D=64 的三方宽范围注意力测量 91 种 RSA、LSA、Mixer 数量组合。默认热身后测量三次，可在中断后重用已有组合报告。只有正确性检查通过且元数据兼容的完整表可用于搜索。选择与该表匹配的 12 层注意力核心在线总秒数预算，随后在启动相关训练阶段前设置 `HATTN_COST_TABLE="$HOME/home/tmp/hattn-b16-imagenet-v1/costs.json"` 与 `HATTN_BUDGET_SECONDS` 并导出两个变量。该预算不含投影、其他算子及离线阶段，最终须另测端到端耗时。
+
+## 真实三方对照
+
+先用一张公开图比较首层输出，检查绝对和相对误差。试跑模型可执行 `block smoke`。正式学生检查通过后，再用同一张公开图检查 12 层输出与 Top-1。
+
+```bash
+CUDA_VISIBLE_DEVICES=0,1,2 bash s-vit/hattention/run_imagenet.sh block
+CUDA_VISIBLE_DEVICES=0,1,2 bash s-vit/hattention/run_imagenet.sh mpc
+```
+
+在 `block-train/comparison.json` 与 `mpc-train/comparison.json` 查看误差。只有首层时没有 Top-1。一次对照无法证明全量精度或协议安全。已有 CPU 宽范围 RSA 极小分母回归用例在 N=100 上出现过超过 0.10 的最大绝对误差。ImageNet 明文审计将分母下限保持在校准用的 0.002，这是一项筛查，不能保证密文中间值的数值精度。保留原测试阈值，单独复核该误差后再评价 MPC 适用性。

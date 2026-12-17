@@ -31,6 +31,10 @@ def all_pairs(heads):
 
 def validate_report(path, shape, paths, args):
     report = json.loads(path.read_text())
+    if getattr(args, "wide_hybrid", False):
+        from .rsa_wide_range import WideRSAProfile
+        if report.get("rsa_profile") != vars(WideRSAProfile()):
+            raise ValueError("expected wide-profile hybrid reports")
     expected = {"backend": args.backend, "world_size": 3, "shape_b_h_n_d": list(shape),
                 "repeats": args.repeats, "seed": args.seed, "input_precision_bits": 17,
                 "ring3_precision_bits": 17, "has_cls_token": True,
@@ -57,6 +61,7 @@ def main():
     group.add_argument("--pairs", nargs="+", type=parse_pair, help="explicit RSA,Mixer counts")
     group.add_argument("--all-counts", action="store_true", help="measure all (H+1)(H+2)/2 combinations")
     parser.add_argument("--resume", action="store_true", help="reuse matching completed case reports")
+    parser.add_argument("--wide-hybrid", action="store_true")
     args = parser.parse_args()
     if args.repeats < 1 or args.case_timeout < 1:
         parser.error("repeats and case-timeout must be positive")
@@ -84,6 +89,8 @@ def main():
                            "--patch-grid", f"{math.isqrt(args.shape[2] - 1)}x{math.isqrt(args.shape[2] - 1)}",
                            "--repeats", str(args.repeats), "--seed", str(args.seed),
                            "--output", str(directory)]
+                if args.wide_hybrid:
+                    command += ["--wide-hybrid", "--input-bound", "16"]
                 _run_case(command, args.case_timeout, args.backend)
             validate_report(report, args.shape, path_types, args)
             paths.append(report)

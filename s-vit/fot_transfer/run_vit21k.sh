@@ -11,12 +11,14 @@ export PYTHONPATH="$repo/s-vit:$repo/CrypTen-main/benchmarks${PYTHONPATH:+:$PYTH
 export OMP_NUM_THREADS="${OMP_NUM_THREADS:-1}"
 stage="${1:-all}"
 case "$stage" in
-    probe|lozo|all) ;;
-    *) echo "usage: bash run_vit21k.sh [probe|lozo|all]" >&2; exit 2 ;;
+    weights|probe|lozo|all) ;;
+    *) echo "usage: bash run_vit21k.sh [weights|probe|lozo|all]" >&2; exit 2 ;;
 esac
 if [[ "$stage" != lozo ]]; then
-    [[ -r "$archive" && -r "$splits" ]] || { echo "Expected $archive and $splits" >&2; exit 1; }
-    [[ ! -e "$out/probe" ]] || { echo "Probe exists. Use lozo or a new VIT21K_OUT." >&2; exit 1; }
+    if [[ "$stage" != weights ]]; then
+        [[ -r "$archive" && -r "$splits" ]] || { echo "Expected $archive and $splits" >&2; exit 1; }
+        [[ ! -e "$out/probe" ]] || { echo "Probe exists. Use lozo or a new VIT21K_OUT." >&2; exit 1; }
+    fi
     python -c 'import torch, scipy, ml_collections, PIL, numpy'
     if [[ ! -e "$weights" ]]; then
         mkdir -p "$(dirname "$weights")"
@@ -31,6 +33,16 @@ if digest(sys.argv[1]) != CHECKPOINT_SHA256:
     raise SystemExit("ImageNet-21K checkpoint checksum mismatch")
 PY
         ln "$tmp" "$weights"
+    fi
+    if [[ "$stage" == weights ]]; then
+        python - "$weights" <<'PY'
+import sys
+from fot_transfer.vit21k_probe import CHECKPOINT_SHA256, digest
+if digest(sys.argv[1]) != CHECKPOINT_SHA256:
+    raise SystemExit("ImageNet-21K checkpoint checksum mismatch")
+print("Verified ViT-B/16", sys.argv[1])
+PY
+        exit 0
     fi
     python -u -m fot_transfer.vit21k_probe --checkpoint "$weights" --splits "$splits" \
         --archive "$archive" --device "${VIT21K_DEVICE:-cuda}" \

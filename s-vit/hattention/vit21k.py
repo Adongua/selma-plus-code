@@ -9,7 +9,9 @@ from sgelu.sgelu import g2
 from .reference import grouped_hattention, lsa_attention, mixer_attention, rsa_attention
 
 EPS = round(1e-5 * 2**17) / 2**17
+CALIBRATION_MIN = .002
 FORMAT = 'vit21k_hattention_cifar10_v1'
+IMAGENET_FORMAT = 'vit21k_hattention_imagenet1k_v1'
 PATHS = ('rsa', 'lsa', 'mixer')
 
 
@@ -18,18 +20,21 @@ def round_q17(value):
     return torch.round(value * 131072) / 131072
 
 
-def layout(paths):
+def layout(paths, classes=10):
+    if classes not in (10, 1000):
+        raise ValueError('unsupported number of classes')
     if len(paths) != 12 or any(len(row) != 12 or set(row) - set(PATHS) for row in paths):
         raise ValueError('expected 12 layers of 12 fixed hAttention heads')
     blocks = [dict(paths=list(row), pre_eps=1e-6, norm_eps=1e-6) for row in paths]
     return dict(dim=768, patches=196, grid=[14, 14], image_shape=[3, 224, 224],
                 stride=[16, 16], padding=[0, 0], blocks=blocks, norm_eps=1e-6,
-                classes=10, fixture=False, source=FORMAT, pre_ln_ffn=True)
+                classes=classes, fixture=False, source=FORMAT if classes == 10 else IMAGENET_FORMAT,
+                pre_ln_ffn=True)
 
 
-def shapes():
+def shapes(classes=10):
     required = {'cls': (1, 1, 768), 'pos': (1, 197, 768)}
-    layers = {'conv': (768, 3, 16, 16), 'norm': (768,), 'head': (10, 768)}
+    layers = {'conv': (768, 3, 16, 16), 'norm': (768,), 'head': (classes, 768)}
     for i in range(12):
         for tag, shape in [('pre', (768,)), ('norm', (768,)), ('qkv', (2304, 768)),
                            ('proj', (768, 768)), ('fc1', (3072, 768)), ('fc2', (768, 3072))]:
@@ -41,9 +46,9 @@ def shapes():
 
 
 def validate(spec, params):
-    if spec != layout([b['paths'] for b in spec['blocks']]):
+    if spec != layout([b['paths'] for b in spec['blocks']], spec['classes']):
         raise ValueError('wrong ViT-B/16 layout')
-    if {k: tuple(v.shape) for k, v in params.items()} != shapes():
+    if {k: tuple(v.shape) for k, v in params.items()} != shapes(spec['classes']):
         raise ValueError('wrong ViT-B/16 parameter shapes')
     for name, p in params.items():
         bound = 4 if name.rpartition('.')[0].split('.')[-1] in ('norm', 'pre') else 64
@@ -54,7 +59,7 @@ def validate(spec, params):
 def load_student(path, device='cpu', dtype=torch.float64):
     """Load a candidate. This does not certify any input or any MPC backend."""
     obj = torch.load(path, map_location='cpu', weights_only=True)
-    if obj['format'] != FORMAT:
+    if obj['format'] not in (FORMAT, IMAGENET_FORMAT) or obj['format'] != obj['spec']['source']:
         raise ValueError('not a ViT-B/16 hAttention student')
     spec, params = obj['spec'], obj['params']
     validate(spec, params)
@@ -90,7 +95,7 @@ def _shrink(peak, target):
 
 
 @torch.no_grad()
-def calibrate(teacher, images, rsa_cap=6, chunk=8):
+def calibrate(teacher, images, rsa_cap=6, chunk=8, *, layer_fits=None):
     """Select and fold public calibration constants. The teacher stays untouched."""
     params, routes, records = {}, [], []
     def copy_layer(name, layer):
@@ -137,23 +142,32 @@ def calibrate(teacher, images, rsa_cap=6, chunk=8):
                 fit_path(mixer_attention(v, (14, 14)), target)]
         denominator_min = torch.stack(minima).amin(0)
         errors = torch.stack([fit[0] for fit in fits], 1)
-        errors[denominator_min < .002, 0] = torch.inf
+        errors[denominator_min < CALIBRATION_MIN, 0] = torch.inf
         chosen = choose_paths(errors.tolist(), rsa_cap)
         paths = [PATHS[j] for j in chosen]
         routes.append(paths)
-        gain = torch.stack([fits[j][1][h] for h, j in enumerate(chosen)])
-        offset = torch.cat([fits[j][2][h] for h, j in enumerate(chosen)])
         # LSA is linear in both Q and K. Invert their scaling in the projection.
         qk_scale = torch.where(torch.tensor([p == 'rsa' for p in paths], device=q.device),
                                qk_scale, _shrink(torch.maximum(peaks[0], peaks[1]), 7))
         factor = torch.stack([qk_scale, qk_scale, v_scale]).flatten().repeat_interleave(64)
         params[key + 'qkv.weight'].mul_(factor[:, None])
         params[key + 'qkv.bias'].mul_(factor)
-        proj = params[key + 'proj.weight']
-        params[key + 'proj.bias'].add_(proj @ offset)
-        gain = gain / v_scale / torch.stack([qk_scale[h].square() if j == 1 else q.new_ones(())
-                                             for h, j in enumerate(chosen)])
-        proj.mul_(gain.repeat_interleave(64))
+        def affine(indices):
+            gain = torch.stack([fits[j][1][h] for h, j in enumerate(indices)])
+            offset = torch.stack([fits[j][2][h] for h, j in enumerate(indices)])
+            gain = gain / v_scale / torch.stack([qk_scale[h].square() if j == 1 else q.new_ones(())
+                                                 for h, j in enumerate(indices)])
+            return gain, offset
+
+        if layer_fits is None:
+            gain, offset = affine(chosen)
+            proj = params[key + 'proj.weight']
+            params[key + 'proj.bias'].add_(proj @ offset.flatten())
+            proj.mul_(gain.repeat_interleave(64))
+        else:
+            # Retain both fitted endpoints for the shared LSA/Mixer gate.
+            # Fold only the selected endpoint into the projection after search.
+            layer_fits.append([affine([0 if j == 0 else mode for j in chosen]) for mode in (1, 2)])
         mid = tokens + att.out(target.transpose(1, 2).reshape_as(tokens))
         channels, next_tokens = [], []
         for batch in mid.split(chunk):
@@ -191,7 +205,7 @@ def calibrate(teacher, images, rsa_cap=6, chunk=8):
     for name, value in params.items():
         if is_residual(name):
             value.mul_(residual)
-    spec = layout(routes)
+    spec = layout(routes, teacher.head.out_features)
     validate(spec, params)
     return spec, params, dict(layers=records, teacher_residual_abs_max=peak.item(),
                               residual_scale=residual, samples=len(images),
@@ -239,7 +253,10 @@ class StudentOps(PlainOps):
         if self.audit and ids:
             _, aux = rsa_attention(q[:, ids], k[:, ids], v[:, ids], epsilon=EPS, return_aux=True)
             self.check(aux['scores'], 16 - 2**-17, self.prefix + 'rsa.score')
-            self.observe(self.prefix + 'rsa.denominator', aux['denominator'], .0005, 2048)
+            # Keep the calibration margin in the ImageNet audit. Q17 rounding
+            # can dominate the output of rows near the protocol minimum.
+            minimum = CALIBRATION_MIN if spec.get('source') == IMAGENET_FORMAT else .0005
+            self.observe(self.prefix + 'rsa.denominator', aux['denominator'], minimum, 2048)
         return grouped_hattention(q, k, v, block['paths'], rho=q.shape[-1]**-.5,
                                   epsilon=EPS, patch_grid=tuple(spec['grid']))
 

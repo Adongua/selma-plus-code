@@ -35,10 +35,21 @@ def public_inputs(a):
                 or report['source']['split_sha256'] != digest(a.splits)):
             raise ValueError('expected a fully audited unmodified student and the same data split')
         spec, params = load_student(root / 'best.pt')
-        archive, split, _ = load_data(a.archive, a.splits, include_test=False)
-        images, labels = archive['train']
-        idx = balanced_subset(split['indices']['public'], labels, 1)[0]
-        image = transform(images[idx]).unsqueeze(0).double()
+        if a.imagenet_root:
+            from .imagenet_data import Images, PREPROCESS, read_split, subset
+            if (spec['classes'] != 1000 or report['source']['dataset'] != 'ImageNet-1K'
+                    or report['source']['preprocessing'] != PREPROCESS):
+                raise ValueError('expected ImageNet-1K student')
+            public = read_split(Path(a.splits).parent, 'public')
+            sample = Images(Path(a.imagenet_root), subset(public, 1))[0][0]
+            image = sample.unsqueeze(0).double()
+        else:
+            if spec['classes'] != 10:
+                raise ValueError('expected CIFAR-10 student')
+            archive, split, _ = load_data(a.archive, a.splits, include_test=False)
+            images, labels = archive['train']
+            idx = balanced_subset(split['indices']['public'], labels, 1)[0]
+            image = transform(images[idx]).unsqueeze(0).double()
     if a.first_block:
         params = {k: v for k, v in params.items() if k.startswith(('conv.', 'b0.')) or k in ('pos', 'cls')}
     prompt = image.new_zeros(spec['patches'], spec['dim'])
@@ -101,14 +112,18 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--student')
     p.add_argument('--splits')
-    p.add_argument('--archive')
+    data = p.add_mutually_exclusive_group()
+    data.add_argument('--archive')
+    data.add_argument('--imagenet-root')
     p.add_argument('--fixture', action='store_true')
     p.add_argument('--first-block', action='store_true')
     p.add_argument('--device', choices=['cuda', 'cpu'], default='cuda')
     p.add_argument('--output', required=True)
     a = p.parse_args()
-    if not a.fixture and not all((a.student, a.splits, a.archive)):
-        p.error('expected --student, --splits and --archive')
+    if not a.fixture and not all((a.student, a.splits, a.archive or a.imagenet_root)):
+        p.error('expected --student, --splits and either --archive or --imagenet-root')
+    if a.imagenet_root and Path(a.splits).name != 'manifest.json':
+        p.error('expected --splits /path/to/manifest.json')
     if a.device == 'cuda' and torch.cuda.device_count() < 3:
         p.error('three visible CUDA devices required')
     root = Path(a.output).resolve()
