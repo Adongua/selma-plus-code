@@ -13,6 +13,29 @@ export PYTHONPATH="$repo/s-vit:$repo/CrypTen-main:$repo/CrypTen-main/benchmarks$
 export OMP_NUM_THREADS="${OMP_NUM_THREADS:-1}"
 stage="${1:-help}"
 if [[ $# -gt 0 ]]; then shift; fi
+mode=original
+suffix=""
+case "$stage" in
+  pair)
+    case "${1:-}" in
+      status) exec python "$repo/s-vit/hattention/imagenet_comparison.py" "$out/${2:-train}" ;;
+      smoke|search|distill|audit|all) ;;
+      *) echo "usage: bash run_imagenet.sh pair smoke|search|distill|audit|all|status" >&2; exit 2 ;;
+    esac
+    bash "$0" supervised "$@"
+    bash "$0" feature "$@"
+    exit 0
+    ;;
+  supervised|feature)
+    mode="$stage"
+    suffix="-$mode"
+    stage="${1:-help}"
+    case "$stage" in
+      smoke|search|distill|audit|all|status|mpc|block) shift ;;
+      *) echo "expected a student stage after $mode" >&2; exit 2 ;;
+    esac
+    ;;
+esac
 case "$stage" in
   weights)
     bash "$repo/s-vit/fot_transfer/run_vit21k.sh" weights
@@ -41,21 +64,21 @@ case "$stage" in
         extra+=(--cost-table "$HATTN_COST_TABLE" --budget-seconds "${HATTN_BUDGET_SECONDS:?set an attention budget in seconds}")
     fi
     python -u -m hattention.distill_imagenet "$stage" --root "$data" --manifest "$splits" \
-      --output "$out/$branch" --checkpoint "$weights" --device "$device" "${extra[@]}" "$@"
+      --output "$out/$branch" --mode "$mode" --checkpoint "$weights" --device "$device" "${extra[@]}" "$@"
     ;;
   block|mpc)
-    branch="${1:-train}"
+    branch="${1:-train}$suffix"
     extra=()
     if [[ "$stage" == block ]]; then extra+=(--first-block); fi
     python -u -m hattention.check_vit21k --student "$out/$branch" --imagenet-root "$data" \
       --splits "$splits/manifest.json" --device "$device" --output "$out/$stage-$branch" "${extra[@]}"
     ;;
   status)
-    python - "$data" "$splits" "$out/${1:-train}" <<'PY'
+    python - "$data" "$splits" "$out/${1:-train}" "$out/${1:-train}$suffix" <<'PY'
 import json
 from pathlib import Path
 import sys
-data, splits, out = map(Path, sys.argv[1:])
+data, splits, probe, out = map(Path, sys.argv[1:])
 def read(path):
     return json.loads(path.read_text()) if path.is_file() else {}
 download = read(data/'download.json')
@@ -66,7 +89,7 @@ if subset:
     print('subset shards', len(subset['done']), '/', len(subset['shards']))
 print('splits', read(splits/'manifest.json').get('sizes', 'not prepared'))
 print('run', out)
-teacher = read(out/'teacher.json')
+teacher = read(probe/'teacher.json')
 if teacher:
     print('teacher', teacher['selected'])
 for tag in ('search', 'distill'):
@@ -77,7 +100,7 @@ for tag in ('search', 'distill'):
     if 'initial' in r:
         print('initial top1', r['initial']['top1'], 'CE', r['initial']['loss'])
     for row in r['epochs']:
-        print('epoch', row['epoch'], 'training CE', row['train']['ce'], row.get('validation', ''))
+        print('epoch', row['epoch'], 'train', row['train'], row.get('validation', ''))
     if 'selection' in r:
         print('structure', r['selection']['costs'], 'alpha', r['selection']['alpha'])
 report = read(out/'report.json')
@@ -87,5 +110,5 @@ if report:
         print(key, {k:v for k,v in report['audit'][key].items() if k != 'sites'})
 PY
     ;;
-  *) echo "usage: bash run_imagenet.sh weights|download|prepare|subset-download|subset-prepare|costs|smoke|teacher|search|distill|audit|all|status|block|mpc" >&2; exit 2 ;;
+  *) echo "usage: bash run_imagenet.sh [pair|supervised|feature] weights|download|prepare|subset-download|subset-prepare|costs|smoke|teacher|search|distill|audit|all|status|block|mpc" >&2; exit 2 ;;
 esac

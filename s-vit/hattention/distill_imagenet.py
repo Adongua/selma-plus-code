@@ -12,6 +12,7 @@ from fot_transfer.data import digest
 from fot_transfer.vit21k_probe import CHECKPOINT_SHA256, load_vit
 from .distill_vit21k import metrics, objective
 from .imagenet_data import Images, PREPROCESS, SEED, SIZES, read_split, subset, write_json
+from .imagenet_features import TAPS, feature_objective
 from .imagenet_search import SearchOps, costs
 from .vit21k import (IMAGENET_FORMAT, StudentOps, calibrate, classify, is_residual, load_student,
                      round_q17, validate)
@@ -97,14 +98,19 @@ def checked(path, source):
     return obj
 
 
-def targets(out, source, public, device):
-    head = checked(out/'teacher.pt', source)
+def targets(a, source, public):
+    out = Path(a.output)
+    probe_source = {k: v for k, v in source.items() if k != 'comparison'}
+    head = checked(out/'teacher.pt', probe_source)
+    weights = {k: v.to(a.device) for k, v in head['weights'].items()}
+    if a.mode == 'feature':
+        return None, weights, head['metrics']
     if digest(out/'features.pt') != head['features_sha256']:
         raise ValueError('public teacher cache changed')
-    x, y = checked(out/'features.pt', source)['public']
+    x, y = checked(out/'features.pt', probe_source)['public']
     if not torch.equal(y, torch.tensor([row[1] for row in public])) or x.shape != (len(public), 768):
         raise ValueError('cached targets do not match public data')
-    return x, {k: v.to(device) for k, v in head['weights'].items()}
+    return x, weights, head['metrics']
 
 
 @torch.no_grad()
@@ -127,14 +133,28 @@ def artifact(spec, params, source, **meta):
                 params={k: p.detach().cpu() for k, p in params.items()}, **meta)
 
 
-def optimize(a, out, source, public, val, spec, params, cal, ops, stage, cached, head):
+def trainable_parameters(params, freeze_head):
+    trainable = {}
+    for k, p in params.items():
+        p.requires_grad_(not (freeze_head and k.startswith('head.')))
+        if p.requires_grad:
+            trainable[k] = p
+    return trainable
+
+
+def check_probe(params, head):
+    for k, expected in head.items():
+        if not torch.equal(params['head.'+k], expected):
+            raise ValueError('student does not contain the shared frozen probe')
+
+
+def optimize(a, out, source, public, val, spec, params, cal, ops, stage, supervision, head, teacher_metrics):
     searching = stage == 'search'
     n = min(a.search_samples, len(public)) if searching else len(public)
     epochs = a.search_epochs if searching else a.epochs
     scale = cal['residual_scale']
-    for v in params.values():
-        v.requires_grad_(True)
-    groups = [dict(params=[p for k, p in params.items() if is_residual(k) == scaled],
+    trainable = trainable_parameters(params, a.mode != 'original')
+    groups = [dict(params=[p for k, p in trainable.items() if is_residual(k) == scaled],
                    lr=a.lr * (scale if scaled else 1.)) for scaled in (False, True)]
     optimizer = torch.optim.AdamW(groups, weight_decay=0.)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, epochs*math.ceil(n/a.batch_size))
@@ -155,25 +175,35 @@ def optimize(a, out, source, public, val, spec, params, cal, ops, stage, cached,
         del state
     else:
         report = dict(source=source, stage=stage, status='running', epochs=[], calibration=cal,
-                      teacher=checked(out/'teacher.pt', source)['metrics'], mpc_validated=False,
+                      teacher=teacher_metrics, mpc_validated=False,
                       private_samples_used=0, official_val_read=False)
         if not searching:
             before = evaluate(a, spec, params, val)
             report['initial'] = before
             emit('fixed_initial', top1=before['top1'], ce=before['loss'], failures=before['failures'])
+    if a.mode != 'original':
+        check_probe(params, head)
+    names = ('ce', 'kd', 'cls_mse')
+    if a.mode == 'feature':
+        names = tuple(f'tokens_{i}_mse' for i in TAPS) + ('cls_mse',)
+    fields = ('loss', *names, 'range_penalty')
     report_file = out/(stage+'.json')
     write_json(report_file, report)
     for epoch in range(len(report['epochs'])+1, epochs+1):
         count = 0
-        total = torch.zeros(5, device=a.device)
+        total = torch.zeros(len(fields), device=a.device)
         for step, (x, y, idx) in enumerate(batches(a, public[:n], shuffle=SEED+epoch), 1):
             optimizer.zero_grad(set_to_none=True)
             if searching:
                 gate_opt.zero_grad(set_to_none=True)
-            cls_target = cached[idx].to(a.device)
-            target = F.linear(cls_target, head['weight'], head['bias'])
-            logits, cls = classify(spec, ops, x.to(a.device))
-            task, (ce, kl, mse) = objective(logits, cls, y.to(a.device), target, cls_target, 2.)
+            x = x.to(a.device)
+            if a.mode == 'feature':
+                task, parts = feature_objective(supervision, spec, ops, x)
+            else:
+                cls_target = supervision[idx].to(a.device)
+                target = F.linear(cls_target, head['weight'], head['bias'])
+                logits, cls = classify(spec, ops, x)
+                task, parts = objective(logits, cls, y.to(a.device), target, cls_target, 2.)
             penalty = ops.range_penalty()
             loss = task + penalty
             if searching:
@@ -181,7 +211,7 @@ def optimize(a, out, source, public, val, spec, params, cal, ops, stage, cached,
             loss.backward()
             for p in groups[1]['params']:
                 p.grad.mul_(scale)
-            torch.nn.utils.clip_grad_norm_(list(params.values()), 1., error_if_nonfinite=True)
+            torch.nn.utils.clip_grad_norm_(list(trainable.values()), 1., error_if_nonfinite=True)
             optimizer.step()
             scheduler.step()
             if searching:
@@ -190,13 +220,14 @@ def optimize(a, out, source, public, val, spec, params, cal, ops, stage, cached,
                 with torch.no_grad():
                     for gate in ops.gates:
                         gate.lsa_alpha.clamp_(0, 1)
-            count += len(y)
-            total += torch.stack([loss, ce, kl, mse, penalty]).detach() * len(y)
+            count += len(x)
+            total += torch.stack([loss, *parts, penalty]).detach() * len(x)
             if step == 1 or step % 100 == 0 or count == n:
                 emit('train_progress', stage=stage, epoch=epoch, step=step, samples=count, total=n,
-                     ce=float(total[1]/count), loss=float(total[0]/count))
-        row = dict(epoch=epoch, samples=count,
-                   train=dict(zip(('loss', 'ce', 'kd', 'cls_mse', 'range_penalty'), (total/count).tolist())))
+                     **dict(zip(fields, (total/count).tolist())))
+        if a.mode != 'original':
+            check_probe(params, head)
+        row = dict(epoch=epoch, samples=count, train=dict(zip(fields, (total/count).tolist())))
         if searching:
             row['alpha'] = [float(g.lsa_alpha) for g in ops.gates]
         else:
@@ -230,28 +261,32 @@ def search(a, out, source, public, val):
         checked(out/'fixed.pt', source)
         return
     budget = costs(a.cost_table, a.budget_seconds, a.lsa_budget)
-    cache, head = targets(out, source, public, a.device)
+    cache, head, teacher_metrics = targets(a, source, public)
     teacher = load_vit(a.checkpoint, a.device, num_classes=1000)
     teacher.head.load_state_dict(head)
     data = Images(Path(a.root), public)
     x = torch.stack([data[i][0] for i in range(min(len(public), a.calibration_samples))])
     fits = []
     spec, params, cal = calibrate(teacher, x.to(a.device), a.rsa_cap, min(a.batch_size, 8), layer_fits=fits)
+    if a.mode == 'feature':
+        cache = teacher.transformer
     del teacher, x
     emit('calibration', teacher_logit_error=cal['teacher_logit_max_error'],
          residual_scale=cal['residual_scale'], initial_head_choices=cal['heads'])
     ops = SearchOps(params, spec, fits, budget)
-    optimize(a, out, source, public, val, spec, params, cal, ops, 'search', cache, head)
+    optimize(a, out, source, public, val, spec, params, cal, ops, 'search', cache, head, teacher_metrics)
 
 
 def distill(a, out, source, public, val):
-    cache, head = targets(out, source, public, a.device)
+    cache, head, teacher_metrics = targets(a, source, public)
+    if a.mode == 'feature':
+        cache = load_vit(a.checkpoint, a.device, num_classes=1000).transformer
     fixed = checked(out/'fixed.pt', source)
     spec = fixed['spec']
     validate(spec, fixed['params'])
     params = {k: p.to(a.device) for k, p in fixed['params'].items()}
     optimize(a, out, source, public, val, spec, params, fixed['calibration'],
-             StudentOps(params), 'distill', cache, head)
+             StudentOps(params), 'distill', cache, head, teacher_metrics)
 
 
 @torch.no_grad()
@@ -278,6 +313,17 @@ def audit(a, out, source, public, val):
         raise SystemExit('Range audit failed. Do not use this student for MPC.')
 
 
+def ensure_output(out, source):
+    out.mkdir(parents=True, exist_ok=True)
+    if (out/'source.json').exists():
+        if json.loads((out/'source.json').read_text()) != source:
+            raise ValueError('different run configuration; choose a fresh output root')
+    else:
+        if any(out.iterdir()):
+            raise FileExistsError('nonempty output directory without source.json')
+        write_json(out/'source.json', source)
+
+
 def run(a):
     manifest, out = Path(a.manifest), Path(a.output)
     public, val = [read_split(manifest, k) for k in ('public', 'val')]
@@ -287,23 +333,28 @@ def run(a):
     val = subset(val, 32 if a.smoke else len(val))
     selection = val[:5000]
     settings = {k: v for k, v in vars(a).items()
-                if k not in ('stage', 'output', 'root', 'workers', 'manifest', 'checkpoint', 'cost_table')}
+                if k not in ('stage', 'output', 'root', 'workers', 'manifest', 'checkpoint', 'cost_table', 'mode')}
     source = dict(dataset='ImageNet-1K', split_sha256=digest(manifest/'manifest.json'),
                   checkpoint_sha256=CHECKPOINT_SHA256, preprocessing=PREPROCESS, settings=settings,
                   cost_sha256=digest(a.cost_table) if a.cost_table else None,
                   public=len(public), validation=len(val), selection=len(selection))
-    out.mkdir(parents=True, exist_ok=True)
-    if (out/'source.json').exists():
-        if json.loads((out/'source.json').read_text()) != source:
-            raise ValueError('different run configuration; choose a fresh output root')
-    else:
-        if any(out.iterdir()):
-            raise FileExistsError('nonempty output directory without source.json')
-        write_json(out/'source.json', source)
-    for name, stage in [('teacher', prepare_teacher), ('search', search), ('distill', distill), ('audit', audit)]:
+    ensure_output(out, source)
+    if a.stage in ('teacher', 'all'):
+        emit('stage', name='teacher', public=len(public), selection=len(selection), smoke=a.smoke)
+        prepare_teacher(a, out, source, public, selection)
+        if a.stage == 'teacher':
+            return
+    if a.mode != 'original':
+        # The original linear probe is shared. Keep student artifacts separate.
+        checked(out/'teacher.pt', source)
+        source['comparison'] = dict(mode=a.mode, frozen_head=True, probe_sha256=digest(out/'teacher.pt'),
+                                    taps=list(TAPS) if a.mode == 'feature' else [])
+        out = out.with_name(out.name+'-'+a.mode)
+        ensure_output(out, source)
+    for name, stage in [('search', search), ('distill', distill), ('audit', audit)]:
         if a.stage not in (name, 'all'):
             continue
-        emit('stage', name=name, public=len(public), selection=len(selection), smoke=a.smoke)
+        emit('stage', name=name, public=len(public), selection=len(selection), smoke=a.smoke, mode=a.mode)
         stage(a, out, source, public, val if name == 'audit' else selection)
 
 
@@ -314,6 +365,7 @@ def main():
         ap.add_argument('--'+k, required=True)
     ap.add_argument('--device', choices=['cpu', 'cuda'], default='cuda')
     ap.add_argument('--smoke', action='store_true')
+    ap.add_argument('--mode', choices=['original', 'supervised', 'feature'], default='original')
     ap.add_argument('--cost-table')
     ap.add_argument('--budget-seconds', type=float)
     ap.add_argument('--lsa-budget', type=int, default=48)

@@ -17,6 +17,37 @@ bash s-vit/hattention/run_imagenet.sh status smoke
 
 每类 30 张用于教师分类头、搜索和蒸馏，共 30,000 张。每类另留 6 张用于内部验证，共 6,000 张。正式训练从中取每类 5 张选择模型，审计覆盖全部 6,000 张，包含选模型用的图片。该结果仅用于内部验证。看到 `smoke_only` 和 `failures {}` 后，可用同一组环境变量执行下文的 `teacher` 等正式阶段。
 
+## 对照实验，冻结同一个 ImageNet-1K 分类头
+
+沿用上方三个环境变量。先检查磁盘余量。两组分别保存搜索与蒸馏的 AdamW 状态、固定结构以及最佳模型，试跑与正式运行也各占一份空间。在同一个输出目录中串行执行。
+
+```bash
+df -h "$HOME/home"
+export CUDA_VISIBLE_DEVICES=0
+RUN=s-vit/hattention/run_imagenet.sh
+bash "$RUN" pair smoke
+bash "$RUN" pair status smoke
+```
+
+两组都出现 `smoke_only` 和 `failures {}` 后运行正式实验。各阶段也可以用 `bash "$RUN" pair all` 连续执行。脚本先执行监督组，再执行特征组。如果某组审计失败，检查失败项并单独执行另一组，例如 `bash "$RUN" feature all`。
+
+```bash
+bash "$RUN" teacher
+bash "$RUN" status
+bash "$RUN" pair search
+bash "$RUN" pair status
+bash "$RUN" pair distill
+bash "$RUN" pair audit
+bash "$RUN" pair status
+```
+
+- `teacher` 冻结 Google ViT-B/16，提取 CLS 并用标签训练一次共享线性分类头。已有相同配置时复用。两组从相同预训练权重、校准样本、顺序与预算开始，各自搜索结构。分类头从优化器中排除，每轮检查权重不变。无前缀的原始训练入口仍会更新学生分类头。
+- `supervised` 采用标签 CE、教师 logits KL、最终 CLS MSE。分类头固定，梯度经分类头传给学生骨干。
+- `feature` 的搜索和蒸馏更新只使用教师骨干特征及正则项。冻结教师在同一批图片上额外前向一次，无梯度，无多层特征磁盘缓存。第 4、8、12 个 block 输出按 token 做无仿射 LayerNorm，每层的 CLS 和其余 patch 的 MSE 各占一半。三层损失取均值，再加最终带仿射 LayerNorm 的 CLS MSE。分类头用于校验和评估，标签仍用于训练共享分类头和验证选模。整个实验包含监督环节。
+- 两组使用相同的 GeLU 范围惩罚，搜索时另加相同的门控和成本正则项。训练 loss 含义不同，不能直接比较。两组可选出不同结构，比较的是完整流程。
+- 共享教师位于 `train/`，两组学生分别位于 `train-supervised/` 与 `train-feature/`。试跑把目录名中的 `train` 换成 `smoke`。使用 `feature` 或 `supervised` 替换 `pair` 可单独运行。MPC 检查也可指定分组，例如 `bash "$RUN" feature block train`，仍须先通过对应的明文审计。
+- `pair status` 核对分类头文件哈希、数据划分和训练配置。教师与学生均在同一批 5,000 张内部验证图上比较。两组学生额外比较 6,000 张内部验证图上的 FP32 和输入及权重 Q17 舍入结果。后者包含选模图片。试跑只检查流程，下游迁移效果还需单独测量。
+
 ## 磁盘空间受限时使用子集
 
 子集下载按固定版本的上游分片顺序，每类保留最先遇到的 60 张，共 60,000 张。随后按种子 20261109 随机划分为每类 50 张公开训练图和 10 张内部验证图。这是按类别平衡的顺序截取，不是从完整训练集随机抽样。官方验证集和三方预留图片不包含在子集中。每个分片下载后转换并释放，进程中断时重新运行命令。下载前检查磁盘余量低于 15 GiB 时停止，单个分片的下载和并发使用磁盘仍可能降低余量，请监控磁盘。
