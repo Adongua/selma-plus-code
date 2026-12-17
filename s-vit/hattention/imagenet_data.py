@@ -127,6 +127,105 @@ def allocate(counts, total):
     return base
 
 
+def download_subset(root):
+    """First 60 per class in the pinned upstream shard order, restartable."""
+    import shutil
+    import pyarrow.parquet as pq
+    from getpass import getpass
+    from huggingface_hub import HfApi, get_token, hf_hub_download
+    token = get_token() or getpass('Hugging Face read token (hidden, not saved): ').strip()
+    if not token:
+        raise ValueError('a read token is required')
+    root.mkdir(parents=True, exist_ok=True)
+    train, state_file = root / 'train', root / 'subset-download.json'
+    classes = list(taxonomy())
+    if state_file.exists():
+        state = json.loads(state_file.read_text())
+        if state.get('repo') != REPO or state.get('per_class') != 60:
+            raise ValueError('invalid subset state')
+    else:
+        if train.exists():
+            raise FileExistsError('use a fresh subset root')
+        info = HfApi().dataset_info(REPO, token=token)
+        shards = sorted(s.rfilename for s in info.siblings if re.fullmatch(r'data/train-\d+-of-\d+\.parquet', s.rfilename))
+        if not info.sha or not shards or len(shards) != int(Path(shards[0]).stem.split('-')[-1]):
+            raise ValueError('unexpected shard list')
+        state = dict(repo=REPO, revision=info.sha, shards=shards, done=[], per_class=60)
+        write_json(state_file, state)
+    for c in classes:
+        (train / c).mkdir(parents=True, exist_ok=True)
+    counts = {c: len(list((train / c).glob('*.JPEG'))) for c in classes}
+    if max(counts.values()) > 60:
+        raise ValueError('too many subset images')
+    for name in state['shards']:
+        if min(counts.values()) == 60:
+            break
+        if name in state['done']:
+            continue
+        if shutil.disk_usage(root).free < 15 * 1024**3:
+            raise OSError('less than 15 GiB free; download stopped')
+        print(json.dumps(dict(event='shard_started', shard=name, images=sum(counts.values()), minimum=min(counts.values()))), flush=True)
+        with tempfile.TemporaryDirectory(dir=root) as cache:
+            path = hf_hub_download(REPO, filename=name, revision=state['revision'], repo_type='dataset', cache_dir=cache, token=token)
+            parquet = pq.ParquetFile(path)
+            label_key = 'label' if 'label' in parquet.schema_arrow.names else 'labels'
+            index = 0
+            for batch in parquet.iter_batches(batch_size=64, columns=['image', label_key]):
+                for row in batch.to_pylist():
+                    label = row[label_key]
+                    if not isinstance(label, int) or not 0 <= label < len(classes):
+                        raise ValueError('invalid label')
+                    c = classes[label]
+                    dest = train / c / f'{Path(name).stem}-{index:06d}.JPEG'
+                    index += 1
+                    if dest.exists() or counts[c] >= 60:
+                        continue
+                    record = row['image']
+                    if isinstance(record, dict):
+                        wnid = re.search(r'n[0-9]{8}', record.get('path') or '')
+                        if wnid and wnid.group() != c:
+                            raise ValueError('label order mismatch')
+                        record = record['bytes']
+                    if not record:
+                        raise ValueError('missing image bytes')
+                    tmp = dest.with_suffix('.part')
+                    tmp.write_bytes(record)
+                    tmp.replace(dest)
+                    counts[c] += 1
+        state['done'].append(name)
+        write_json(state_file, state)
+    if min(counts.values()) != 60:
+        raise ValueError('not enough images per class')
+    print(json.dumps(dict(event='subset_complete', images=sum(counts.values()), shards=len(state['done']))), flush=True)
+
+
+def prepare_subset(root, manifest):
+    classes = list(taxonomy())
+    if manifest.exists():
+        raise FileExistsError(f'split directory already exists: {manifest}')
+    state = json.loads((root/'subset-download.json').read_text())
+    if state.get('repo') != REPO or state.get('per_class') != 60:
+        raise ValueError('invalid subset download state')
+    manifest.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=manifest.parent) as stage:
+        stage = Path(stage)
+        with (stage/'public.txt').open('w') as public, (stage/'val.txt').open('w') as val:
+            for c in classes:
+                names = sorted((root/'train'/c).glob('*.JPEG'))
+                if len(names) != 60:
+                    raise ValueError(f'{c}: expected 60 images, got {len(names)}')
+                random.Random(f'{SEED}/{c}').shuffle(names)
+                for i, name in enumerate(names):
+                    (public if i < 50 else val).write(f'{c}/{name.name}\n')
+        hashes = {k: digest(stage/(k+'.txt')) for k in ('public', 'val')}
+        desc = dict(format='imagenet1k_subset_v1', sizes=dict(public=50000, val=10000), sha256=hashes,
+                    seed=SEED, devkit_sha256=DEVKIT_SHA256, official_val_read=False,
+                    source_revision=state['revision'], selection='first 60 per class in upstream shard order')
+        write_json(stage/'manifest.json', desc)
+        stage.rename(manifest)
+    print(json.dumps(desc), flush=True)
+
+
 def partition(counts, sizes):
     remaining = list(counts)
     result = {}
@@ -189,12 +288,14 @@ def read_split(manifest, name):
         raise ValueError('only public and internal validation splits may be read here')
     desc = json.loads((manifest / 'manifest.json').read_text())
     path = manifest / (name+'.txt')
-    if (desc['format'] != 'imagenet1k_train_v1' or desc['devkit_sha256'] != DEVKIT_SHA256
-            or desc['sizes'] != SIZES or desc['seed'] != SEED or digest(path) != desc['sha256'][name]):
+    valid_sizes = (desc['format'] == 'imagenet1k_train_v1' and desc['sizes'] == SIZES) or (
+        desc['format'] == 'imagenet1k_subset_v1' and desc['sizes'] == {'public': 50000, 'val': 10000})
+    if (not valid_sizes or desc['devkit_sha256'] != DEVKIT_SHA256
+            or desc['seed'] != SEED or digest(path) != desc['sha256'][name]):
         raise ValueError('split manifest mismatch')
     lines = path.read_text().splitlines()
     classes = {s: i for i, s in enumerate(taxonomy())}
-    if len(set(lines)) != SIZES[name] or len(lines) != SIZES[name]:
+    if len(set(lines)) != desc['sizes'][name] or len(lines) != desc['sizes'][name]:
         raise ValueError('invalid split size or repeated path')
     result = []
     for path in lines:
@@ -253,14 +354,18 @@ class Images(torch.utils.data.Dataset):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument('stage', choices=['download', 'prepare'])
+    ap.add_argument('stage', choices=['download', 'prepare', 'subset-download', 'subset-prepare'])
     ap.add_argument('--root', type=Path, required=True)
     ap.add_argument('--manifest', type=Path, required=True)
     a = ap.parse_args()
     if a.stage == 'download':
         download(a.root)
-    else:
+    elif a.stage == 'prepare':
         prepare(a.root, a.manifest)
+    elif a.stage == 'subset-download':
+        download_subset(a.root)
+    else:
+        prepare_subset(a.root, a.manifest)
 
 
 if __name__ == '__main__':

@@ -1,5 +1,23 @@
 # ViT-B/16 在 ImageNet-1K 上搜索和蒸馏异构注意力
 
+## 磁盘空间受限时使用子集
+
+子集下载按固定版本的上游分片顺序，每类保留最先遇到的 60 张，共 60,000 张。随后按种子 20261109 随机划分为每类 50 张公开训练图和 10 张内部验证图。这是按类别平衡的顺序截取，不是从完整训练集随机抽样。官方验证集和三方预留图片不包含在子集中。每个分片下载后转换并释放，进程中断时重新运行命令。下载前检查磁盘余量低于 15 GiB 时停止，单个分片的下载和并发使用磁盘仍可能降低余量，请监控磁盘。
+
+环境准备参见下文。每个终端执行下列环境变量，子集与原先完整数据集的路径独立。
+
+```bash
+export IMAGENET_ROOT="$HOME/home/datasets/imagenet-1k-subset-60-v1"
+export IMAGENET_SPLITS="$HOME/home/tmp/imagenet-1k-subset-60-splits-v1"
+export HATTN_IN_OUT="$HOME/home/tmp/hattn-b16-imagenet-subset-60-v1"
+bash s-vit/hattention/run_imagenet.sh subset-download
+bash s-vit/hattention/run_imagenet.sh subset-prepare
+CUDA_VISIBLE_DEVICES=0 bash s-vit/hattention/run_imagenet.sh smoke
+bash s-vit/hattention/run_imagenet.sh status smoke
+```
+
+下载需已获 ImageNet 数据集访问权限的 Hugging Face read token。完整训练将使用 50,000 张公开图，模型选择从 10,000 张内部验证图取 5,000 张，最终审计用全部内部验证图。该子集规模较小，效果需要实测。
+
 本实验从 Google ImageNet-21K 的 `ViT-B_16.npz` 开始，使用 ImageNet-1K 公开训练样本拟合 1000 类教师分类头、搜索结构并蒸馏固定学生。学生保留 12 层、每层 12 头、197 个 token 和 768 维隐藏表示。教师和学生均使用 pre-LN 残差。
 
 公开阶段允许反向传播。后续在 CIFAR-10、CIFAR-100 或 SVHN 做零阶迁移时，要为目标任务单独建立分类头、划分数据和测量微调前基线。本流程不读取这三个下游数据集。此前的 [CIFAR-10 蒸馏入口](VIT21K.md) 仍可单独复现。

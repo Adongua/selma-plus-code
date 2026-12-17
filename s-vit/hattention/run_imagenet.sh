@@ -17,11 +17,11 @@ case "$stage" in
   weights)
     bash "$repo/s-vit/fot_transfer/run_vit21k.sh" weights
     ;;
-  download|prepare)
-    if [[ "$stage" == download && -d "$base/tmp/imagenet-download-deps" ]]; then
+  download|prepare|subset-download|subset-prepare)
+    if [[ "$stage" == *download && -d "$base/tmp/imagenet-download-deps" ]]; then
       export PYTHONPATH="$base/tmp/imagenet-download-deps:$PYTHONPATH"
     fi
-    python -u -m hattention.imagenet_data "$stage" --root "$data" --manifest "$splits"
+    python -u -m hattention.imagenet_data "$stage" --root "$data" --manifest "$splits" "$@"
     ;;
   costs)
     python -u -m hattention.calibrate_group_costs --wide-hybrid --shape 1x12x197x64 \
@@ -61,6 +61,9 @@ def read(path):
 download = read(data/'download.json')
 if download:
     print('train shards', len(download['done']), '/', len(download['shards']), 'images', sum(download['done'].values()))
+subset = read(data/'subset-download.json')
+if subset:
+    print('subset shards', len(subset['done']), '/', len(subset['shards']))
 print('splits', read(splits/'manifest.json').get('sizes', 'not prepared'))
 print('run', out)
 teacher = read(out/'teacher.json')
@@ -84,5 +87,5 @@ if report:
         print(key, {k:v for k,v in report['audit'][key].items() if k != 'sites'})
 PY
     ;;
-  *) echo "usage: bash run_imagenet.sh weights|download|prepare|costs|smoke|teacher|search|distill|audit|all|status|block|mpc" >&2; exit 2 ;;
+  *) echo "usage: bash run_imagenet.sh weights|download|prepare|subset-download|subset-prepare|costs|smoke|teacher|search|distill|audit|all|status|block|mpc" >&2; exit 2 ;;
 esac

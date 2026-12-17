@@ -19,6 +19,34 @@ from hattention.vit21k import EPS, IMAGENET_FORMAT, StudentOps, layout, shapes
 
 
 class ImageNetTests(unittest.TestCase):
+    def test_subset_download_resume(self):
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+        names = ['data/train-00000-of-00002.parquet', 'data/train-00001-of-00002.parquet']
+        info = SimpleNamespace(sha='pinned', siblings=[SimpleNamespace(rfilename=n) for n in names])
+        calls = []
+        def fetch(repo, *, filename, revision, repo_type, cache_dir, token):
+            calls.append(filename)
+            if len(calls) == 2:
+                raise ConnectionError('interrupted')
+            path = Path(cache_dir)/'shard.parquet'
+            count = 30
+            pq.write_table(pa.table({'image': [dict(path=None, bytes=b'image')]*(2*count),
+                                     'label': [0]*count+[1]*count}), path)
+            return path
+        hub = SimpleNamespace(HfApi=lambda: SimpleNamespace(dataset_info=lambda *a, **k: info),
+                              get_token=lambda: 'secret', hf_hub_download=fetch)
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(sys.modules, huggingface_hub=hub), \
+                patch.object(data, 'taxonomy', return_value={'n00000001': 60, 'n00000002': 60}), \
+                patch('shutil.disk_usage', return_value=SimpleNamespace(free=20*1024**3)), patch('builtins.print'):
+            root = Path(tmp)
+            with self.assertRaises(ConnectionError):
+                data.download_subset(root)
+            data.download_subset(root)
+            data.download_subset(root)
+            self.assertEqual(calls, [*names, names[1]])
+            self.assertEqual([len(list((root/'train'/c).glob('*.JPEG'))) for c in ('n00000001', 'n00000002')], [60, 60])
+            self.assertNotIn('secret', (root/'subset-download.json').read_text())
     def test_official_counts(self):
         counts = data.taxonomy()
         self.assertEqual((len(counts), sum(counts.values())), (1000, 1281167))
