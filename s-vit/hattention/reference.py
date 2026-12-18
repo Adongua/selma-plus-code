@@ -165,11 +165,14 @@ def grouped_hattention(
     patch_grid: Optional[Tuple[int, int]] = None,
     has_cls_token: bool = True,
     rsa_exact_relu: bool = False,
+    prompt_tokens: int = 0,
 ) -> torch.Tensor:
     """Executes heads in path groups and restores their original order."""
 
     _validate_qkv(q, k, v)
     paths = normalize_head_types(head_types, q.shape[1])
+    if prompt_tokens < 0 or (prompt_tokens and not has_cls_token):
+        raise ValueError("prompt tokens must follow CLS")
     if q.shape[-2] != v.shape[-2]:
         raise ValueError("grouped self-attention requires matching q and v token counts")
     if rho is None:
@@ -199,6 +202,11 @@ def grouped_hattention(
                 group_v,
                 rho=rho,
             )
+        elif prompt_tokens:
+            # CLS and inserted prompts bypass the spatial permutation.
+            prefix = 1 + prompt_tokens
+            patches = mixer_attention(group_v[:, :, prefix:], patch_grid, False)
+            group_output = torch.cat((group_v[:, :, :prefix], patches), dim=2)
         else:
             group_output = mixer_attention(
                 group_v,

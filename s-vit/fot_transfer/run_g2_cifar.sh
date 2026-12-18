@@ -10,6 +10,7 @@ export OMP_NUM_THREADS="${OMP_NUM_THREADS:-1}"
 module=fot_transfer.g2_cifar
 case "${1:-}" in
     fot|fot-status|fot-smoke) module=fot_transfer.g2_fot ;;
+    fozo|fozo-status|fozo-smoke) module=fot_transfer.g2_fozo ;;
 esac
 exec python -u -m "$module" "$@" --student "$src/train-feature" --output "$out" \
     --archive "$base/datasets/cifar-10-python.tar.gz" \

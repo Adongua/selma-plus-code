@@ -234,9 +234,10 @@ def is_residual(name):
 
 class StudentOps(PlainOps):
     """Same paths as PlainOps, with optional per-site range collection."""
-    def __init__(self, params, audit=False):
+    def __init__(self, params, audit=False, *, prompt_tokens=0):
         super().__init__(params)
         self.audit = audit
+        self.prompt_tokens = prompt_tokens
         self.extrema = {}
         self.limits = {}
         self.penalties = []
@@ -273,7 +274,8 @@ class StudentOps(PlainOps):
             minimum = CALIBRATION_MIN if spec.get('source') in (IMAGENET_FORMAT, IMAGENET_G2_FORMAT, CIFAR_G2_FORMAT) else .0005
             self.observe(self.prefix + 'rsa.denominator', aux['denominator'], minimum, 2048)
         return grouped_hattention(q, k, v, block['paths'], rho=q.shape[-1]**-.5,
-                                  epsilon=EPS, patch_grid=tuple(spec['grid']))
+                                  epsilon=EPS, patch_grid=tuple(spec['grid']),
+                                  prompt_tokens=self.prompt_tokens)
 
     def report(self):
         if not self.audit or not self.extrema:
