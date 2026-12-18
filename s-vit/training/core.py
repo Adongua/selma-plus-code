@@ -61,20 +61,26 @@ class PlainAdam:
         self.v = torch.zeros_like(self.z)
         self.step = 0
 
-    def update(self, delta, u):
+    def update(self, delta, u, *, enforce_bounds=True):
+        """Only floating-point diagnostics may opt out of the fixed-point bounds."""
         p = self.config
         c = p.rank * float(delta) / (2 * p.sigma)
-        if not math.isfinite(c) or abs(c) > p.c_bound:
+        if not math.isfinite(c):
+            raise ArithmeticError("nonfinite direction coefficient")
+        if enforce_bounds and abs(c) > p.c_bound:
             raise ArithmeticError("direction coefficient outside numerical contract")
         g = c * u.cpu().double()
-        self.step += 1
-        self.m = p.beta1 * self.m + (1 - p.beta1) * g
-        self.v = p.beta2 * self.v + (1 - p.beta2) * (c * c) * u.cpu().double().square()
-        mh = self.m / (1 - p.beta1 ** self.step)
-        vh = self.v / (1 - p.beta2 ** self.step)
-        self.z = self.z - p.lr * mh / (vh.sqrt() + p.epsilon)
-        if not torch.isfinite(self.z).all() or self.z.abs().max() > p.z_bound:
+        step = self.step + 1
+        m = p.beta1 * self.m + (1 - p.beta1) * g
+        v = p.beta2 * self.v + (1 - p.beta2) * (c * c) * u.cpu().double().square()
+        mh = m / (1 - p.beta1 ** step)
+        vh = v / (1 - p.beta2 ** step)
+        z = self.z - p.lr * mh / (vh.sqrt() + p.epsilon)
+        if not torch.isfinite(torch.stack((m, v, mh, vh, z))).all():
+            raise ArithmeticError("nonfinite Adam state")
+        if enforce_bounds and z.abs().max() > p.z_bound:
             raise ArithmeticError("prompt latent outside numerical contract")
+        self.step, self.m, self.v, self.z = step, m, v, z
         return self.z
 
     def state(self):

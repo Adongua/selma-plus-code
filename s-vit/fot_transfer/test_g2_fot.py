@@ -93,3 +93,38 @@ class PromptTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'labels'):
             self.execute()
         self.assertFalse(self.path.exists())
+
+    def test_step_19_and_larger_coefficients_are_not_clipped(self):
+        cfg = g2_fot.ZOConfig()
+        strict = g2_fot.PlainAdam(cfg)
+        opt = g2_fot.PlainAdam(cfg)
+        stats = {}
+        u = torch.tensor([1., 0., 0., 0.], dtype=torch.float64)
+        for _ in range(18):
+            g2_fot.audited_update(opt, 0., u, stats)
+            strict.update(0., u)
+        c = 10.077387690544128
+        delta = 2*cfg.sigma*c/cfg.rank
+        with self.assertRaisesRegex(ArithmeticError, 'direction coefficient'):
+            strict.update(delta, u)
+        self.assertEqual(strict.step, 18)
+        g2_fot.audited_update(opt, delta, u, stats)
+        self.assertEqual(stats['first_c_step'], 19)
+        self.assertAlmostEqual(opt.m[0].item(), (1-cfg.beta1)*c)
+        self.assertAlmostEqual(opt.v[0].item(), (1-cfg.beta2)*c*c)
+        opt.z[1] = 8.5
+        g2_fot.audited_update(opt, -1., u, stats)
+        self.assertEqual(stats['max_abs_c'], 20.)
+        self.assertEqual(stats['c_exceeded_steps'], 2)
+        self.assertEqual(stats['z_exceeded_steps'], 1)
+        self.assertEqual(stats['max_abs_z'], 8.5)
+
+    def test_nonfinite_updates_never_commit(self):
+        opt = g2_fot.PlainAdam(g2_fot.ZOConfig())
+        stats = {}
+        for delta in (float('nan'), float('inf'), 1e200):
+            with self.assertRaisesRegex(ArithmeticError, 'nonfinite'):
+                g2_fot.audited_update(opt, delta, torch.ones(4)/2, stats)
+            self.assertEqual(opt.step, 0)
+            self.assertFalse(any(t.any() for t in (opt.z, opt.m, opt.v)))
+            self.assertFalse(stats)

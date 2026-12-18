@@ -54,6 +54,10 @@ def show(report):
             print(f"{run['seed']} | 已保存 {last['step']} 步 | Top-1 {v['top1']:.2%} | "
                   f"CE {v['loss']:.6f} | 错→对 {v['wrong_to_correct']} | 对→错 {v['correct_to_wrong']} "
                   f"| 验证越界 {last['failures']}")
+            if 'optimizer_audit' in last:
+                stats = last['optimizer_audit']
+                print(f"  最大 |c| {stats['max_abs_c']:.6g} | |c|>8 {stats['c_exceeded_steps']} 步 "
+                      f"| 最大 |z| {stats['max_abs_z']:.6g} | |z|>8 {stats['z_exceeded_steps']} 步")
     if report.get('progress'):
         print('当前进度', report['progress'])
     if report.get('error'):
@@ -83,6 +87,21 @@ def restore(run, cfg):
     return opt
 
 
+def audited_update(opt, delta, u, stats):
+    """Keep the unmodified FP64 update and count violations of the Q24 profile."""
+    cfg = opt.config
+    c = cfg.rank * delta / (2*cfg.sigma)
+    z = opt.update(delta, u, enforce_bounds=False)
+    for key, peak, bound in (('c', abs(c), cfg.c_bound), ('z', z.abs().max().item(), cfg.z_bound)):
+        maximum, count = 'max_abs_'+key, key+'_exceeded_steps'
+        stats[maximum] = max(stats.get(maximum, 0.), peak)
+        stats[count] = stats.get(count, 0) + int(peak > bound)
+        if peak > bound and stats[count] == 1:
+            stats['first_'+key+'_step'] = opt.step
+            emit('plaintext_bound_exceeded', seed=cfg.seed, step=opt.step, variable=key,
+                 peak=peak, bound=bound)
+
+
 def advance(a, spec, params, data, cache, reference, report, run, target, path):
     seed = run['seed']
     cfg = ZOConfig(**run['config'])
@@ -97,24 +116,26 @@ def advance(a, spec, params, data, cache, reference, report, run, target, path):
     stream = training_stream(data, a, seed, opt.step)
     ops = StudentOps(params)
     samples = run['observations'][-1]['samples'] if opt.step else 0
+    stats = run['observations'][-1]['optimizer_audit'].copy() if opt.step else {}
     for step in range(opt.step+1, target+1):
         _, owner, x, y = next(stream)
         plus, minus, u = two_queries(spec, ops, matrix, opt, x.to(a.device), y.to(a.device))
         delta = plus-minus
         try:
-            opt.update(delta, u)
+            audited_update(opt, delta, u, stats)
         except ArithmeticError as exc:
             raise ArithmeticError(f'seed={seed} step={step} c={cfg.rank*delta/(2*cfg.sigma)}: {exc}') from exc
         samples += len(y)
         if step == 1 or step % 100 == 0 or step == target:
             report['progress'] = dict(seed=seed, step=step, samples=samples, owner=owner,
-                                      queries=2*step, target=target)
+                                      queries=2*step, target=target, optimizer_audit=stats.copy())
             write_json(path, report)
             emit('training_progress', **report['progress'], mean_perturbed_ce=(plus+minus)/2)
     prompt = (matrix @ opt.z.to(a.device)).to(params['cls'].dtype)
     audit = ProbeOps(params, cache)
     val, _ = evaluate(spec, audit, data['val'], a, prompt, target, reference)
     row = dict(step=target, queries=2*target, samples=samples, validation=val,
+               optimizer_audit=stats,
                gain_pp=100*(val['top1']-report['initial']['top1']),
                prompt_rms=prompt.square().mean().sqrt().item(),
                failures=audit.report()['failures'])
@@ -131,7 +152,8 @@ def panel(a, spec, params, data, cache, path, targets, seeds):
     for k in ('weight', 'bias'):
         params['head.'+k] = cache[k].to(params['cls'])
     configs = [asdict(ZOConfig(rank=4, sigma=.1, lr=.03, epsilon=.01, seed=s)) for s in seeds]
-    identity = dict(format='g2_cifar_fot_r4_v1', meta=cache['meta'], configs=configs,
+    identity = dict(format='g2_cifar_fot_r4_v2', meta=cache['meta'], configs=configs,
+                    optimizer_bounds='audit_only_fp64', mpc_validated=False,
                     probe_sha256=digest(a.output/'probe.pt'), batch_size=a.batch_size,
                     eval_batch_size=a.eval_batch_size, device=a.device, targets=targets)
     previous = json.loads(path.read_text()) if path.exists() else None
@@ -181,8 +203,11 @@ def run(a):
     small_probe = smoke and not (a.output / 'probe.pt').is_file()
     if small_probe:
         a.output = a.output / 'smoke'
-    path = a.output / ('fot-r4-smoke.json' if smoke else 'fot-r4.json')
+    path = a.output / ('fot-r4-plaintext-smoke.json' if smoke else 'fot-r4-plaintext.json')
     if a.stage == 'fot-status':
+        if not path.exists() and (a.output / 'fot-r4.json').exists():
+            print('旧版严格限值实验，尚无新版明文记录')
+            path = a.output / 'fot-r4.json'
         if not path.exists():
             print('尚无正式 FoT 验证记录', path)
             return
