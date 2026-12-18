@@ -217,17 +217,8 @@ def status(root):
         print('selected', info['selected_step'], info['selected'])
 
 
-def run(a):
-    if a.stage == 'status':
-        if not (a.output / 'probe.json').exists() and (a.output / 'smoke').exists():
-            status(a.output / 'smoke')
-        else:
-            status(a.output)
-        return
-    smoke = a.stage == 'smoke'
-    root = a.output / 'smoke' if smoke else a.output
-    if smoke:
-        a.steps = a.eval_every = 2
+def prepare(a, smoke):
+    """Load the same student, transform and split for probes, LOZO and FoT."""
     torch.set_num_threads(1)
     spec, params, meta = load_source(a.student, smoke)
     archive, split, _ = load_data(a.archive, a.splits, include_test=False)
@@ -241,6 +232,21 @@ def run(a):
     data = {k: Images(archive, 'train', ids, 224) for k, ids in groups.items()}
     meta.update(split_sha256=digest(a.splits), archive_sha256=archive['archive_sha256'],
                 classes=split['classes'], official_test_read=False, plaintext=True)
+    return spec, params, data, meta
+
+
+def run(a):
+    if a.stage == 'status':
+        if not (a.output / 'probe.json').exists() and (a.output / 'smoke').exists():
+            status(a.output / 'smoke')
+        else:
+            status(a.output)
+        return
+    smoke = a.stage == 'smoke'
+    root = a.output / 'smoke' if smoke else a.output
+    if smoke:
+        a.steps = a.eval_every = 2
+    spec, params, data, meta = prepare(a, smoke)
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
     if a.stage != 'head':
         params = {k: v.to(device=a.device, dtype=torch.float32) for k, v in params.items()}

@@ -41,3 +41,19 @@ bash s-vit/fot_transfer/run_g2_cifar.sh status
 默认根目录为 `~/home/tmp/hattn-b16-feature-g2-cifar10-v1`，可用 `G2_CIFAR_OUT` 指定新目录。`probe.json`、`head.json` 和 `full-*/report.json` 分开记录。若已有匹配的完整结果则复用。全模型用验证 Top-1 优先、CE 次优选取，包含第 0 步。选中 0 代表保留原学生和 `probe.pt` 中的分类头，只有微调后胜出的模型才写为 `full-*/best.pt`。范围异常记录在报告中，不对明文激活裁剪，不能据此认定满足 MPC 要求。
 
 单独执行 `full` 时可用 `--seed`、`--steps`、`--eval-every`、`--lr`、`--sigma` 调整实验，均从相同的公开头重新开始。显存紧张时可用 `--eval-batch 4` 降低特征提取和验证的批量。中断的全模型实验不自动覆盖。
+
+## 原版 FoT 的配对实验
+
+已完成 `probe` 后，在相同环境、相同 `HATTN_IN_OUT` 和 `G2_CIFAR_OUT` 下执行。该入口独立于 `all`，不会重训或覆盖已有分类头。
+
+```bash
+CUDA_VISIBLE_DEVICES=0 bash s-vit/fot_transfer/run_g2_cifar.sh fot-smoke &&
+CUDA_VISIBLE_DEVICES=0 bash s-vit/fot_transfer/run_g2_cifar.sh fot
+```
+
+另一个终端可执行 `bash s-vit/fot_transfer/run_g2_cifar.sh fot-status`。中断后重复原命令会从最近一个完整验证点继续，请勿并发写入同一报告。冒烟测试只用 40 张验证图、一个种子和两步更新。正式结果单独写入 `fot-r4.json`。
+
+- 复用原始特征蒸馏学生和公开 Adam 分类头，固定全部权重。先核对零提示的逐图预测与缓存是否一致。验证沿用 FP32 骨干和 CPU FP64 分类头。训练查询使用 FP32，基底和 Adam 状态使用 FP64。
+- 沿用[原 FoT](GRID_FOT.md) 的 random-r4。公开正交基底将 4 个零初始化系数展开为 196×768 的加性 patch 提示。每步在同批图像上使用单位球面方向做正负两次前向，按 CE 差更新系数。BS 4，扰动半径 0.1，学习率 0.03，Adam 的 ε 为 0.01。保留原系数和提示坐标的数值限制。
+- 三个种子 20261107、20261108、20261109 依次完成各里程碑。每个种子训练一轮，轮换三个训练分片，保留末尾小批，共 40,000 张、10,002 步、20,004 次训练前向。验证调用另计。每次验证保存系数、Adam 状态、基底摘要和验证结果。
+- 主要看末步三个种子的平均 Top-1 相对无提示的变化及各自涨跌。中间点用来观察曲线。第 400 步的 20261108 与默认 Full LOZO 使用同一数据顺序和训练查询数。每净增一张正确分类对应 0.02 个百分点。若 CE 降低但净增为零，只说明 CE 改善。仅在验证时记录激活范围，官方测试集未参与。

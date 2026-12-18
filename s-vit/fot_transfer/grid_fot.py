@@ -79,7 +79,8 @@ def two_queries(spec, ops, matrix, opt, x, y):
     u = direction(opt.step + 1, cfg)
     # Both forwards use the same examples and center. Only one scalar is needed.
     def loss(z):
-        logits = forward(spec, ops, x, matrix @ z.to(matrix.device))
+        # Keep the public basis and optimizer in double, including for FP32 students.
+        logits = forward(spec, ops, x, (matrix @ z.to(matrix.device)).to(x.dtype))
         return F.cross_entropy(logits, y).item()
 
     plus = loss(opt.z + cfg.sigma * u)
