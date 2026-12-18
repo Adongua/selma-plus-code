@@ -25,6 +25,11 @@ def public_inputs(a):
     if a.fixture:
         spec, params = fixture()
         spec['pre_ln_ffn'] = True
+        if a.fixture_g2:
+            from sgelu.sgelu import MU0
+            from .rescale_imagenet import rescale_ffn
+            params = rescale_ffn(params, {0: .75})
+            spec['blocks'][0]['gelu_mu'] = .75 * MU0
         image = torch.linspace(-.5, .5, 48, dtype=torch.float64).reshape(1, 3, 4, 4)
     else:
         root = Path(a.student)
@@ -97,6 +102,7 @@ def worker(rank, rendezvous, a):
                 raise ArithmeticError('nonfinite 3PC output')
             diff = (result-expected).abs()
             report = dict(fixture=a.fixture, samples=1, security_validated=False,
+                          layer_gelu_mu=[b.get('gelu_mu') for b in spec['blocks']],
                           secret_range_checks=True, first_block_only=a.first_block,
                           top1_match=None if a.first_block else bool(result.argmax() == expected.argmax()),
                           max_abs_error=float(diff.max()), mean_abs_error=float(diff.mean()),
@@ -116,10 +122,13 @@ def main():
     data.add_argument('--archive')
     data.add_argument('--imagenet-root')
     p.add_argument('--fixture', action='store_true')
+    p.add_argument('--fixture-g2', action='store_true', help='rescale the public mini fixture')
     p.add_argument('--first-block', action='store_true')
     p.add_argument('--device', choices=['cuda', 'cpu'], default='cuda')
     p.add_argument('--output', required=True)
     a = p.parse_args()
+    if a.fixture_g2 and not a.fixture:
+        p.error('--fixture-g2 requires --fixture')
     if not a.fixture and not all((a.student, a.splits, a.archive or a.imagenet_root)):
         p.error('expected --student, --splits and either --archive or --imagenet-root')
     if a.imagenet_root and Path(a.splits).name != 'manifest.json':

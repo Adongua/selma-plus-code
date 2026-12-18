@@ -157,3 +157,30 @@ CUDA_VISIBLE_DEVICES=0,1,2 bash s-vit/hattention/run_imagenet.sh mpc
 ```
 
 在 `block-train/comparison.json` 与 `mpc-train/comparison.json` 查看误差。只有首层时没有 Top-1。一次对照无法证明全量精度或协议安全。已有 CPU 宽范围 RSA 极小分母回归用例在 N=100 上出现过超过 0.10 的最大绝对误差。ImageNet 明文审计将分母下限保持在校准用的 0.002，这是一项筛查，不能保证密文中间值的数值精度。保留原测试阈值，单独复核该误差后再评价 MPC 适用性。
+
+## 首尾两层 G2 等价缩放与审计
+
+对已经完成 `feature audit` 的学生执行下列操作。原报告可以是 `range_failure`。无需重新训练、下载或拟合分类头。只读取原有 `train-feature/best.pt`、`report.json`、图片及清单。转换后的模型和报告写入独立的 `train-feature-g2/`。重复执行会核对来源、权重和分层参数，避免再次缩放同一份权重。
+
+```bash
+cd "$HOME/home/selma-plus-code"
+conda activate selma-plus
+export IMAGENET_ROOT="$HOME/home/datasets/imagenet-1k-subset-60-v1"
+export IMAGENET_SPLITS="$HOME/home/tmp/imagenet-1k-subset-36-splits-v1"
+export HATTN_IN_OUT="$HOME/home/tmp/hattn-b16-imagenet-subset-36-v1"
+CUDA_VISIBLE_DEVICES=0 bash s-vit/hattention/run_imagenet.sh feature-g2 audit
+bash s-vit/hattention/run_imagenet.sh feature-g2 status
+```
+
+第 1 和第 12 层采用 s=0.75。利用 G2(sx, sμ) = s G2(x, μ)，把 FC1 权重及偏置乘 s、FC2 权重除以 s，保持 FC2 偏置不变。每层 μ 显式写入新版模型并在三方预处理时使用，其他层沿用 μ₀。旧模型继续使用原参数。范围检查仍使用 GeLU 绝对值 12 和 ImageNet 明文 RSA 分母下限 0.002。该恒等式对实数成立，浮点舍入和 Q17 编码会引入差异。
+
+默认对 30,000 张公开训练图及 6,000 张内部验证图各执行 FP32 和输入、权重舍入 Q17 两轮。原模型和新模型对同一批图片做配对比较，合计 144,000 个样本前向。每份结果的 `vs_original` 表示相对相同精度的原模型的变化，包含 Top-1 差值（百分点）、预测类别变化张数及 logits 最大和平均绝对误差。旧模型仅作明文参照。训练图和内部验证图均用于范围检查，验证图含选模图片。若显存不足，可用 `feature-g2 audit --batch-size 8`。试跑使用 `feature-g2 audit smoke` 和 `feature-g2 status smoke`，要求已有对应的 `smoke-feature/report.json`。
+
+确认范围状态为 `plaintext_checked`、失败列表为空且精度差异可接受后，再依次检查一张公开图的首层、完整三方前向。首层比较结果位于 `block-train-feature-g2/comparison.json`，全模型位于 `mpc-train-feature-g2/comparison.json`。每个命令需要三个可用的 CUDA 设备以及全新的对照输出目录。
+
+```bash
+CUDA_VISIBLE_DEVICES=0,1,2 bash s-vit/hattention/run_imagenet.sh feature-g2 block
+CUDA_VISIBLE_DEVICES=0,1,2 bash s-vit/hattention/run_imagenet.sh feature-g2 mpc
+```
+
+若审计返回 `range_failure`，查看状态和报告的 `audit` 字段，暂停三方测试。明文舍入检查没有模拟全部中间定点运算。即使通过，也不能保证新样本均在范围内或协议安全。三方入口只用于公开样本的实验性数值对照。

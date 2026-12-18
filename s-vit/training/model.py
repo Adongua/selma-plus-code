@@ -2,7 +2,7 @@
 import torch
 import torch.nn.functional as F
 from hattention.reference import grouped_hattention
-from sgelu.sgelu import g2
+from sgelu.sgelu import MU0, g2
 from slayernorm.wide_range import WideLayerNormProfile
 
 
@@ -93,8 +93,8 @@ class PlainOps:
         effective = WideLayerNormProfile(epsilon=epsilon).effective_epsilon
         return F.layer_norm(x, (x.shape[-1],), self.params[name+'.weight'], self.params[name+'.bias'], effective)
 
-    def gelu(self, x):
-        return g2(x)
+    def gelu(self, x, *, mu=MU0):
+        return g2(x, mu)
 
     def attention(self, q, k, v, block, spec):
         from hattention.reference import rsa_attention
@@ -155,7 +155,8 @@ def forward_blocks(spec, ops, x, start, stop):
             x = normalized
         y = ops.linear(normalized, key+'.fc1')
         ops.check(y, 12, key+'.gelu_input')
-        x = x + ops.linear(ops.gelu(y), key+'.fc2')
+        activated = ops.gelu(y, mu=block['gelu_mu']) if 'gelu_mu' in block else ops.gelu(y)
+        x = x + ops.linear(activated, key+'.fc2')
         if trace:
             trace.block_end(i + 1)
     return x

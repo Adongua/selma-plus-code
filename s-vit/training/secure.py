@@ -7,6 +7,7 @@ import math
 import torch
 import torch.distributed as dist
 from contextlib import contextmanager, nullcontext
+from sgelu.sgelu import MU0
 
 
 def open_to(value, dst):
@@ -119,10 +120,10 @@ class SecretOps:
                              raw_share(self.params[name+'.bias']), mat)
         return from_share(out, 17)
 
-    def gelu(self, x):
-        from sgelu.wide_range import prepare_wide_gelu, wide_gelu
+    def gelu(self, x, *, mu=MU0):
+        from sgelu.wide_range import WideGeLUProfile, prepare_wide_gelu, wide_gelu
         with self.span('ring3_prepare', 'gelu'):
-            mat = prepare_wide_gelu(self.base, self.wide, tuple(x.shape))
+            mat = prepare_wide_gelu(self.base, self.wide, tuple(x.shape), WideGeLUProfile(mu=mu))
         return from_share(wide_gelu(self.base, self.wide, raw_share(x), mat), 17)
 
     def attention(self, q, k, v, block, spec):

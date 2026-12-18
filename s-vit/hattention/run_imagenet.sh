@@ -16,6 +16,27 @@ if [[ $# -gt 0 ]]; then shift; fi
 mode=original
 suffix=""
 case "$stage" in
+  feature-g2)
+    suffix="-feature-g2"
+    stage="${1:-help}"
+    case "$stage" in
+      audit)
+        shift
+        branch=train
+        extra=()
+        if [[ "${1:-}" == smoke ]]; then
+          branch=smoke
+          shift
+          extra+=(--smoke --batch-size 4)
+        fi
+        python -u -m hattention.rescale_imagenet --student "$out/$branch-feature" \
+          --root "$data" --manifest "$splits" --device "$device" "${extra[@]}" "$@"
+        exit 0
+        ;;
+      status|block|mpc) shift ;;
+      *) echo "usage: bash run_imagenet.sh feature-g2 audit|status|block|mpc [smoke]" >&2; exit 2 ;;
+    esac
+    ;;
   pair)
     case "${1:-}" in
       status) exec python "$repo/s-vit/hattention/imagenet_comparison.py" "$out/${2:-train}" ;;
@@ -106,9 +127,15 @@ for tag in ('search', 'distill'):
 report = read(out/'report.json')
 if report:
     print(report['status'], 'selected', report['selected_epoch'], 'failures', report['audit']['failures'])
-    for key in ('val', 'val_q17_inputs_weights'):
-        print(key, {k:v for k,v in report['audit'][key].items() if k != 'sites'})
+    for key in ('public', 'val', 'public_q17_inputs_weights', 'val_q17_inputs_weights'):
+        row = report['audit'][key]
+        print(key, {k:v for k,v in row.items() if k != 'sites'})
+        if 'g2_rescale' in report['source']:
+            sites = row['sites']
+            for i in (0, 11):
+                print(f'b{i}.gelu_input', sites[f'b{i}.gelu_input'])
+            print('RSA min', min((v[0] for k,v in sites.items() if k.endswith('rsa.denominator')), default=None))
 PY
     ;;
-  *) echo "usage: bash run_imagenet.sh [pair|supervised|feature] weights|download|prepare|subset-download|subset-prepare|costs|smoke|teacher|search|distill|audit|all|status|block|mpc" >&2; exit 2 ;;
+  *) echo "usage: bash run_imagenet.sh [pair|supervised|feature|feature-g2] weights|download|prepare|subset-download|subset-prepare|costs|smoke|teacher|search|distill|audit|all|status|block|mpc" >&2; exit 2 ;;
 esac

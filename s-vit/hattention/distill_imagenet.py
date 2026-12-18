@@ -114,17 +114,41 @@ def targets(a, source, public):
 
 
 @torch.no_grad()
-def evaluate(a, spec, params, rows, *, q17=False):
+def evaluate(a, spec, params, rows, *, q17=False, reference=None):
     ops = StudentOps(params, audit=True)
     count, correct, ce = 0, 0, 0.
+    if reference is not None:
+        ref_spec, ref_params = reference
+        ref_ops = StudentOps(ref_params)
+        ref_correct = changed = elements = 0
+        ref_ce = sum_abs = max_abs = 0.
     for x, y, _ in batches(a, rows):
         x, y = x.to(a.device), y.to(a.device)
-        logits, _ = classify(spec, ops, round_q17(x) if q17 else x)
+        if q17:
+            x = round_q17(x)
+        logits, _ = classify(spec, ops, x)
+        if reference is not None:
+            original, _ = classify(ref_spec, ref_ops, x)
+            delta = (logits - original).abs()
+            if not torch.isfinite(delta).all():
+                raise ArithmeticError('nonfinite reference comparison')
+            ref_correct += (original.argmax(1) == y).sum().item()
+            ref_ce += F.cross_entropy(original, y, reduction='sum').item()
+            changed += (logits.argmax(1) != original.argmax(1)).sum().item()
+            elements += delta.numel()
+            sum_abs += delta.sum().item()
+            max_abs = max(max_abs, delta.amax().item())
         correct += (logits.argmax(1) == y).sum().item()
         ce += F.cross_entropy(logits, y, reduction='sum').item()
         count += len(y)
         progress('evaluation', count, len(rows), batch_size=len(y), q17_inputs_weights=q17)
-    return dict(samples=count, top1=correct/count, loss=ce/count, **ops.report())
+    result = dict(samples=count, top1=correct/count, loss=ce/count, **ops.report())
+    if reference is not None:
+        result['vs_original'] = dict(original_top1=ref_correct/count, original_ce=ref_ce/count,
+                                     top1_delta_pp=100*(correct-ref_correct)/count,
+                                     changed_predictions=changed, max_abs_logit_error=max_abs,
+                                     mean_abs_logit_error=sum_abs/elements)
+    return result
 
 
 def artifact(spec, params, source, **meta):
@@ -290,7 +314,7 @@ def distill(a, out, source, public, val):
 
 
 @torch.no_grad()
-def audit(a, out, source, public, val):
+def audit(a, out, source, public, val, *, reference=None):
     path = out/'best.pt'
     selected = checked(path, source)['epoch']
     spec, params = load_student(path, a.device, torch.float32)
@@ -298,9 +322,11 @@ def audit(a, out, source, public, val):
     for snap in (False, True):
         if snap:
             params = {k: round_q17(p) for k, p in params.items()}
+            if reference is not None:
+                reference = reference[0], {k: round_q17(p) for k, p in reference[1].items()}
         for k, rows in [('public', public), ('val', val)]:
             tag = k + ('_q17_inputs_weights' if snap else '')
-            records[tag] = evaluate(a, spec, params, rows, q17=snap)
+            records[tag] = evaluate(a, spec, params, rows, q17=snap, reference=reference)
             emit('audit_split', split=tag, **{k: v for k, v in records[tag].items() if k != 'sites'})
     failures = {k: v['failures'] for k, v in records.items() if v['failures']}
     records['failures'] = failures

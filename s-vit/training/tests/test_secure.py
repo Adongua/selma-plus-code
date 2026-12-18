@@ -48,6 +48,14 @@ def worker(rank, rendezvous):
             # accepted by the inference-style path and rejected in diagnostics.
             ops.check(signs, 8., 'disabled-forward-check')
             ops.check_forward_ranges = True
+            # Exercise the smaller public mu at observed ViT extremes and near zero.
+            from sgelu.sgelu import MU0, g2
+            z = torch.tensor([-13.65581, -13.15475, -1., 0., 1., 12.22887], dtype=torch.float64)
+            scaled = crypten.cryptensor(.75*z, src=0, precision=17)
+            ops.check(scaled, 12., 'rescaled-gelu')
+            activated = open_to(ops.gelu(scaled, mu=.75*MU0), 0)
+            if rank == 0:
+                torch.testing.assert_close(activated/.75, g2(z), atol=.01, rtol=0)
             try:
                 ops.check(signs, 8., 'enabled-forward-check')
             except ArithmeticError:
