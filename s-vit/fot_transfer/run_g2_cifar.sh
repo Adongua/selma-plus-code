@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+repo=$(cd "$(dirname "$0")/../.." && pwd)
+base="${VIT21K_BASE:-$HOME/home}"
+src="${HATTN_IN_OUT:-$base/tmp/hattn-b16-imagenet-subset-36-v1}"
+out="${G2_CIFAR_OUT:-$base/tmp/hattn-b16-feature-g2-cifar10-v1}"
+export PYTHONPATH="$repo/s-vit:$repo/CrypTen-main/benchmarks${PYTHONPATH:+:$PYTHONPATH}"
+export OMP_NUM_THREADS="${OMP_NUM_THREADS:-1}"
+exec python -u -m fot_transfer.g2_cifar "$@" --student "$src/train-feature" --output "$out" \
+    --archive "$base/datasets/cifar-10-python.tar.gz" \
+    --splits "${VIT21K_SPLITS:-$base/tmp/cifar10-transfer-splits-v1.json}"

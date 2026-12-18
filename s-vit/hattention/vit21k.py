@@ -14,6 +14,7 @@ CALIBRATION_MIN = .002
 FORMAT = 'vit21k_hattention_cifar10_v1'
 IMAGENET_FORMAT = 'vit21k_hattention_imagenet1k_v1'
 IMAGENET_G2_FORMAT = 'vit21k_hattention_imagenet1k_layer_g2_v1'
+CIFAR_G2_FORMAT = 'vit21k_hattention_cifar10_layer_g2_v1'
 PATHS = ('rsa', 'lsa', 'mixer')
 
 
@@ -30,9 +31,9 @@ def layout(paths, classes=10, *, gelu_mus=None):
     blocks = [dict(paths=list(row), pre_eps=1e-6, norm_eps=1e-6) for row in paths]
     source = FORMAT if classes == 10 else IMAGENET_FORMAT
     if gelu_mus is not None:
-        if classes != 1000 or len(gelu_mus) != len(blocks):
-            raise ValueError('expected one public G2 mu per ImageNet block')
-        source = IMAGENET_G2_FORMAT
+        if len(gelu_mus) != len(blocks):
+            raise ValueError('expected one public G2 mu per block')
+        source = IMAGENET_G2_FORMAT if classes == 1000 else CIFAR_G2_FORMAT
         for block, mu in zip(blocks, gelu_mus):
             if type(mu) is not float:
                 raise ValueError('missing or invalid public G2 mu')
@@ -58,7 +59,7 @@ def shapes(classes=10):
 
 def validate(spec, params):
     mus = None
-    if spec.get('source') == IMAGENET_G2_FORMAT:
+    if spec.get('source') in (IMAGENET_G2_FORMAT, CIFAR_G2_FORMAT):
         mus = [b.get('gelu_mu') for b in spec['blocks']]
     if spec != layout([b['paths'] for b in spec['blocks']], spec['classes'], gelu_mus=mus):
         raise ValueError('wrong ViT-B/16 layout')
@@ -73,7 +74,7 @@ def validate(spec, params):
 def load_student(path, device='cpu', dtype=torch.float64):
     """Load a candidate. This does not certify any input or any MPC backend."""
     obj = torch.load(path, map_location='cpu', weights_only=True)
-    if obj['format'] not in (FORMAT, IMAGENET_FORMAT, IMAGENET_G2_FORMAT) or obj['format'] != obj['spec']['source']:
+    if obj['format'] not in (FORMAT, IMAGENET_FORMAT, IMAGENET_G2_FORMAT, CIFAR_G2_FORMAT) or obj['format'] != obj['spec']['source']:
         raise ValueError('not a ViT-B/16 hAttention student')
     spec, params = obj['spec'], obj['params']
     validate(spec, params)
@@ -269,7 +270,7 @@ class StudentOps(PlainOps):
             self.check(aux['scores'], 16 - 2**-17, self.prefix + 'rsa.score')
             # Keep the calibration margin in the ImageNet audit. Q17 rounding
             # can dominate the output of rows near the protocol minimum.
-            minimum = CALIBRATION_MIN if spec.get('source') in (IMAGENET_FORMAT, IMAGENET_G2_FORMAT) else .0005
+            minimum = CALIBRATION_MIN if spec.get('source') in (IMAGENET_FORMAT, IMAGENET_G2_FORMAT, CIFAR_G2_FORMAT) else .0005
             self.observe(self.prefix + 'rsa.denominator', aux['denominator'], minimum, 2048)
         return grouped_hattention(q, k, v, block['paths'], rho=q.shape[-1]**-.5,
                                   epsilon=EPS, patch_grid=tuple(spec['grid']))
