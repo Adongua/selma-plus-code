@@ -30,7 +30,9 @@ class Images(CifarData):
         return transform(self.images[index]), int(self.labels[index])
 
 
-def load_source(path, smoke):
+def load_source(path, smoke, *, classes=10):
+    if classes not in (10, 100):
+        raise ValueError('expected CIFAR-10 or CIFAR-100')
     report = json.loads((path / 'distill.json').read_text())
     src = report['source']
     comparison = src.get('comparison', {})
@@ -55,11 +57,11 @@ def load_source(path, smoke):
     # Same deterministic transformation as feature-g2 audit, without needing ImageNet.
     spec, params = convert(obj['spec'], obj['params'])
     blocks = spec['blocks']
-    spec = layout([b['paths'] for b in blocks], 10, gelu_mus=[b['gelu_mu'] for b in blocks])
-    params.update({'head.weight': torch.zeros(10, 768), 'head.bias': torch.zeros(10)})
+    spec = layout([b['paths'] for b in blocks], classes, gelu_mus=[b['gelu_mu'] for b in blocks])
+    params.update({'head.weight': torch.zeros(classes, spec['dim']), 'head.bias': torch.zeros(classes)})
     validate(spec, params)
     meta = dict(student_sha256=sha, student_epoch=epoch, residual_scale=scale,
-                backbone=CIFAR_G2_FORMAT, gelu_mu=[b['gelu_mu'] for b in blocks],
+                backbone=spec['source'], gelu_mu=[b['gelu_mu'] for b in blocks],
                 resize='224 bilinear', mean=.5, std=.5, smoke=smoke)
     return spec, params, meta
 
@@ -217,18 +219,27 @@ def status(root):
         print('selected', info['selected_step'], info['selected'])
 
 
-def prepare(a, smoke):
+def prepare(a, smoke, *, dataset='cifar10'):
     """Load the same student, transform and split for probes, LOZO and FoT."""
     torch.set_num_threads(1)
-    spec, params, meta = load_source(a.student, smoke)
-    archive, split, _ = load_data(a.archive, a.splits, include_test=False)
+    if dataset == 'cifar100':
+        from .cifar100 import prepare_data
+        archive, split = prepare_data(a.archive, a.splits)
+        groups = dict(split['indices'])
+        classes = 100
+    elif dataset == 'cifar10':
+        archive, split, _ = load_data(a.archive, a.splits, include_test=False)
+        groups = make_splits(archive['train'][1], 500, 500, 20261109)
+        if any(split['indices'][name] != ids for name, ids in groups.items()):
+            raise ValueError('expected CIFAR-10 transfer split v1 (seed 20261109)')
+        classes = 10
+    else:
+        raise ValueError('unknown transfer dataset')
+    spec, params, meta = load_source(a.student, smoke, classes=classes)
     labels = archive['train'][1]
-    groups = make_splits(labels, 500, 500, 20261109)
-    if any(split['indices'][name] != ids for name, ids in groups.items()):
-        raise ValueError('expected CIFAR-10 transfer split v1 (seed 20261109)')
     if smoke:
         for key in ('public', 'val'):
-            groups[key] = balanced_subset(groups[key], labels, 40)
+            groups[key] = balanced_subset(groups[key], labels, max(40, classes), classes=classes)
     data = {k: Images(archive, 'train', ids, 224) for k, ids in groups.items()}
     meta.update(split_sha256=digest(a.splits), archive_sha256=archive['archive_sha256'],
                 classes=split['classes'], official_test_read=False, plaintext=True)

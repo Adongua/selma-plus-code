@@ -1,4 +1,4 @@
-"""Paired supervised forward-only transfer from random CIFAR-10 classifiers."""
+"""Paired supervised forward-only transfer from random CIFAR classifiers."""
 import argparse
 import json
 import math
@@ -220,7 +220,7 @@ def panel(root, args, spec, params, data, meta):
         {s for s in (0, 400, 1200, 2400, 4800, 7200) if s < epoch}
         | {epoch*i for i in range(1, args.epochs+1)})
     scale = meta['residual_scale']
-    cfg = dict(format='g2_fozo_cifar10_v1', meta=meta, device=args.device, batch_size=args.batch_size,
+    cfg = dict(format=f'g2_fozo_{args.dataset}_v1', meta=meta, device=args.device, batch_size=args.batch_size,
                eval_batch=args.eval_batch, targets=targets, seeds=list(SEEDS[:1] if smoke else SEEDS),
                tokens=3, head_std=.001, head_sigma=.001, head_lr=.0001,
                prompt_std=.05*scale, prompt_sigma=.01*scale, prompt_lr=.001*scale**2,
@@ -258,6 +258,7 @@ def panel(root, args, spec, params, data, meta):
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('stage', choices=['fozo', 'fozo-smoke', 'fozo-status'])
+    p.add_argument('--dataset', choices=['cifar10', 'cifar100'], default='cifar10')
     for key in ('student', 'archive', 'splits', 'output'):
         p.add_argument('--'+key, type=Path, required=True)
     p.add_argument('--device', choices=['cpu', 'cuda'], default='cuda')
@@ -277,7 +278,7 @@ def main():
         return show(json.loads(path.read_text()))
     if a.stage == 'fozo-smoke':
         root = root/'smoke'
-    spec, params, data, meta = prepare(a, a.stage == 'fozo-smoke')
+    spec, params, data, meta = prepare(a, a.stage == 'fozo-smoke', dataset=a.dataset)
     panel(root, a, spec, params, data, meta)
 
 

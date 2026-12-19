@@ -53,11 +53,11 @@ def read_official_archive(path, *, include_test=True):
     return result
 
 
-def make_splits(labels, public_per_class, val_per_class, seed):
+def make_splits(labels, public_per_class, val_per_class, seed, *, classes=10):
     """Every train image assigned exactly once; round-robin remainder across owners."""
     labels=np.asarray(labels)
     groups={'public':[],'val':[],'party-0':[],'party-1':[],'party-2':[]}
-    for cls in range(10):
+    for cls in range(classes):
         ids=np.flatnonzero(labels==cls).tolist()
         random.Random(f'{seed}:class:{cls}').shuffle(ids)
         if public_per_class<1 or val_per_class<1 or len(ids)<=public_per_class+val_per_class:
@@ -72,10 +72,10 @@ def make_splits(labels, public_per_class, val_per_class, seed):
     return groups
 
 
-def balanced_subset(indices, labels, count):
+def balanced_subset(indices, labels, count, *, classes=10):
     """Take deterministic class-interleaved indices without replacement."""
     if count<1 or count>len(indices): raise ValueError('invalid validation sample count')
-    groups=[[i for i in indices if int(labels[i])==label] for label in range(10)]
+    groups=[[i for i in indices if int(labels[i])==label] for label in range(classes)]
     result=[]
     for offset in range(max(map(len,groups))):
         for group in groups:

@@ -15,6 +15,8 @@ FORMAT = 'vit21k_hattention_cifar10_v1'
 IMAGENET_FORMAT = 'vit21k_hattention_imagenet1k_v1'
 IMAGENET_G2_FORMAT = 'vit21k_hattention_imagenet1k_layer_g2_v1'
 CIFAR_G2_FORMAT = 'vit21k_hattention_cifar10_layer_g2_v1'
+CIFAR100_G2_FORMAT = 'vit21k_hattention_cifar100_layer_g2_v1'
+G2_FORMATS = {10: CIFAR_G2_FORMAT, 100: CIFAR100_G2_FORMAT, 1000: IMAGENET_G2_FORMAT}
 PATHS = ('rsa', 'lsa', 'mixer')
 
 
@@ -24,7 +26,7 @@ def round_q17(value):
 
 
 def layout(paths, classes=10, *, gelu_mus=None):
-    if classes not in (10, 1000):
+    if classes not in G2_FORMATS or (classes == 100 and gelu_mus is None):
         raise ValueError('unsupported number of classes')
     if len(paths) != 12 or any(len(row) != 12 or set(row) - set(PATHS) for row in paths):
         raise ValueError('expected 12 layers of 12 fixed hAttention heads')
@@ -33,7 +35,7 @@ def layout(paths, classes=10, *, gelu_mus=None):
     if gelu_mus is not None:
         if len(gelu_mus) != len(blocks):
             raise ValueError('expected one public G2 mu per block')
-        source = IMAGENET_G2_FORMAT if classes == 1000 else CIFAR_G2_FORMAT
+        source = G2_FORMATS[classes]
         for block, mu in zip(blocks, gelu_mus):
             if type(mu) is not float:
                 raise ValueError('missing or invalid public G2 mu')
@@ -59,7 +61,7 @@ def shapes(classes=10):
 
 def validate(spec, params):
     mus = None
-    if spec.get('source') in (IMAGENET_G2_FORMAT, CIFAR_G2_FORMAT):
+    if spec.get('source') in G2_FORMATS.values():
         mus = [b.get('gelu_mu') for b in spec['blocks']]
     if spec != layout([b['paths'] for b in spec['blocks']], spec['classes'], gelu_mus=mus):
         raise ValueError('wrong ViT-B/16 layout')
@@ -74,7 +76,7 @@ def validate(spec, params):
 def load_student(path, device='cpu', dtype=torch.float64):
     """Load a candidate. This does not certify any input or any MPC backend."""
     obj = torch.load(path, map_location='cpu', weights_only=True)
-    if obj['format'] not in (FORMAT, IMAGENET_FORMAT, IMAGENET_G2_FORMAT, CIFAR_G2_FORMAT) or obj['format'] != obj['spec']['source']:
+    if obj['format'] not in (FORMAT, IMAGENET_FORMAT, *G2_FORMATS.values()) or obj['format'] != obj['spec']['source']:
         raise ValueError('not a ViT-B/16 hAttention student')
     spec, params = obj['spec'], obj['params']
     validate(spec, params)
@@ -271,7 +273,7 @@ class StudentOps(PlainOps):
             self.check(aux['scores'], 16 - 2**-17, self.prefix + 'rsa.score')
             # Keep the calibration margin in the ImageNet audit. Q17 rounding
             # can dominate the output of rows near the protocol minimum.
-            minimum = CALIBRATION_MIN if spec.get('source') in (IMAGENET_FORMAT, IMAGENET_G2_FORMAT, CIFAR_G2_FORMAT) else .0005
+            minimum = CALIBRATION_MIN if spec.get('source') in (IMAGENET_FORMAT, *G2_FORMATS.values()) else .0005
             self.observe(self.prefix + 'rsa.denominator', aux['denominator'], minimum, 2048)
         return grouped_hattention(q, k, v, block['paths'], rho=q.shape[-1]**-.5,
                                   epsilon=EPS, patch_grid=tuple(spec['grid']),

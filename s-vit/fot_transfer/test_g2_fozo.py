@@ -75,7 +75,7 @@ class JointTests(unittest.TestCase):
     def test_disjoint_stream_resume_and_no_probe(self):
         data = {f'party-{i}': Batch(self.x[i*5:i*5+5], self.y[i*5:i*5+5]) for i in range(3)}
         data['val'] = Batch(self.x[15:], self.y[15:])
-        args = SimpleNamespace(stage='fozo', batch_size=4, eval_batch=3, device='cpu', epochs=2)
+        args = SimpleNamespace(stage='fozo', dataset='cifar10', batch_size=4, eval_batch=3, device='cpu', epochs=2)
         self.params['head.weight'].fill_(float('nan'))
         with TemporaryDirectory() as folder, redirect_stdout(StringIO()):
             root = Path(folder)

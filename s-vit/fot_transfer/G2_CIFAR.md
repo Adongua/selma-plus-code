@@ -91,3 +91,30 @@ bash s-vit/fot_transfer/run_g2_cifar.sh fozo-status
 - 每个训练步共计算三次骨干前向。两个单头组共用一次无提示特征提取，各算两次头损失。联合组正负各走一次完整的模型。验证单独统计，训练样本特征不会写入磁盘。
 - 默认 BS=4，每种子 1 轮，保留小批。三个种子按 0、400、1,200、2,400、4,800、7,200、10,002 步分段推进。每种子每组最终有 20,004 次训练损失查询。先比较各自末步对第 0 步的增益，再看联合组与 FOZO 单头的配对差。联合组移除提示的结果衡量同一分类头推理时对提示的依赖。它与单头独立训练对照的含义不同。
 - 默认结果在 `~/home/tmp/hattn-b16-feature-g2-cifar10-v1/fozo-random-v1/`。每个验证点保存小型权重和报告，冒烟测试写入独立的 `smoke/`。原命令可从最近一次完整验证恢复，已完成的组会跳过。一次只启动一个训练进程。修改轮数或批量时使用新的 `--run-name`，例如 `fozo --epochs 2 --run-name fozo-random-2ep`，查看时也传相同的 `--run-name`。验证时打印范围检查结果，不代表已验证 MPC。
+
+## CIFAR-100 随机分类头与提示联合训练
+
+沿用 CIFAR-10 五轮实验的 G2 骨干、三个种子和三组更新方法。分类头扩展到 100 个细分类，单头更新 76,900 个参数，联合组更新 79,204 个参数。每类 500 张训练图中，400 张用于微调，50 张用于验证，50 张留作公开集，本轮不使用。官方测试集不参与训练和选模。
+
+在 cx-1 上先准备数据。脚本校验已有的 Python 版压缩包，缺失时从[多伦多大学](https://www.cs.toronto.edu/~kriz/cifar.html)下载约 161 MiB。默认路径为 `~/home/datasets/cifar-100-python.tar.gz`，其他位置可通过 `CIFAR100_ARCHIVE` 指定。校验失败时保留原文件。划分记录默认写入 `~/home/tmp/cifar100-transfer-splits-v1.json`。
+
+```bash
+cd "$HOME/home/selma-plus-code"
+conda activate selma-plus
+git pull --ff-only origin main
+bash s-vit/fot_transfer/run_g2_cifar100.sh prepare
+```
+
+确认输出包含 `Verified CIFAR-100` 和 `Fine labels 100` 后，在同一终端运行。
+
+```bash
+export CUDA_VISIBLE_DEVICES=0
+bash s-vit/fot_transfer/run_g2_cifar100.sh fozo-smoke &&
+bash s-vit/fot_transfer/run_g2_cifar100.sh fozo
+```
+
+默认 BS=4，保留各方末尾的小批，每个种子每组 5 轮共 50,010 步，100,020 次训练损失查询。报告保存在 `~/home/tmp/hattn-b16-feature-g2-cifar100-v1/fozo-random-5ep-v1/`。在另一终端进入相同目录和环境后查看进度。
+
+```bash
+bash s-vit/fot_transfer/run_g2_cifar100.sh fozo-status
+```
