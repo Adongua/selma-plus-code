@@ -72,10 +72,10 @@ def pairs(qs, device):
 
 
 @torch.no_grad()
-def update(heads, z, x, y, plan):
-    """All heads start the step at their own center. Average signed slopes once."""
+def slopes(heads, z, x, y, plan):
+    """Return signed slopes divided by the number of directions in each arm."""
     arm, direction, counts = plan
-    n, classes, dim = heads.shape
+    n, classes, _ = heads.shape
     centers = F.linear(x, heads.flatten(0, 1)).view(len(x), n, classes).transpose(0, 1)
     shifts = F.linear(x, z.flatten(0, 1)).view(len(x), len(z), classes).transpose(0, 1)
     base = centers.index_select(0, arm)
@@ -85,7 +85,26 @@ def update(heads, z, x, y, plan):
     plus, minus = losses.view(2, len(arm), len(x)).mean(-1)
     coeff = heads.new_zeros(n, len(z))
     coeff[arm, direction] = (plus-minus)/(2*SIGMA)
-    heads.view(n, classes*dim).addmm_(coeff/counts, z.flatten(1), alpha=-LR)
+    return coeff/counts
+
+
+@torch.no_grad()
+def update(heads, z, x, y, plan):
+    coeff = slopes(heads, z, x, y, plan)
+    heads.flatten(1).addmm_(coeff, z.flatten(1), alpha=-LR)
+
+
+def direction_batches(data, seed, epoch, step, z, init):
+    """Preserve the original Gaussian stream, including the width of each draw."""
+    first = Directions('mezo', seed, 1, 1)
+    gen = torch.Generator(device=z.device).manual_seed(seed*1000+epoch)
+    for _, x, y in epoch_batches(data, epoch, BS, seed):
+        step += 1
+        original = first.sample(init, step)
+        z[0, :, :-1].copy_(original['weight'])
+        z[0, :, -1].copy_(original['bias'])
+        z[1:].normal_(generator=gen)
+        yield step, x.to(z.device), y.to(z.device)
 
 
 def select(scores):
@@ -137,19 +156,12 @@ def train_seed(root, report, data, seed, qs):
     step, samples = last['step'], last['samples']
     plan = pairs(qs, device)
     z = heads.new_empty(max(qs), *heads.shape[1:])
-    first = Directions('mezo', seed, 1, 1)
     for epoch in range(last['epoch']+1, cfg['epochs']+1):
         # Restartable extra directions. The first direction replays FOZO Head exactly
         # on the same device type. The cached features may differ by FP roundoff.
-        gen = torch.Generator(device=device).manual_seed(seed*1000+epoch)
-        for _, x, y in epoch_batches(data, epoch, BS, seed):
-            step += 1
+        for step, x, y in direction_batches(data, seed, epoch, step, z, init):
             samples += len(y)
-            original = first.sample(init, step)
-            z[0, :, :-1].copy_(original['weight'])
-            z[0, :, -1].copy_(original['bias'])
-            z[1:].normal_(generator=gen)
-            update(heads, z, x.to(device), y.to(device), plan)
+            update(heads, z, x, y, plan)
             if step == 1 or step % 1000 == 0:
                 if not torch.isfinite(heads).all():
                     raise ArithmeticError(f'Nonfinite head at step {step}')
