@@ -15,8 +15,12 @@ if [[ $# -gt 0 ]]; then shift; fi
 case "$stage" in
     prepare)
         exec python -u -m fot_transfer.cifar100 --archive "$archive" --splits "$splits" ;;
+    diagnose|diagnose-smoke|diagnose-status)
+        exec python -u -m fot_transfer.g2_cifar100_diagnose "$stage" \
+            --student "$src/train-feature" --output "$out" --archive "$archive" --splits "$splits" \
+            --checkpoint "${VIT21K_CHECKPOINT:-$base/models/ViT-B_16.npz}" "$@" ;;
     fozo|fozo-smoke|fozo-status) ;;
-    *) echo "usage: bash run_g2_cifar100.sh prepare|fozo-smoke|fozo|fozo-status" >&2; exit 2 ;;
+    *) echo "usage: bash run_g2_cifar100.sh prepare|fozo-smoke|fozo|fozo-status|diagnose-smoke|diagnose|diagnose-status" >&2; exit 2 ;;
 esac
 exec python -u -m fot_transfer.g2_fozo "$stage" --epochs 5 --run-name fozo-random-5ep-v1 "$@" \
     --dataset cifar100 --student "$src/train-feature" --output "$out" \

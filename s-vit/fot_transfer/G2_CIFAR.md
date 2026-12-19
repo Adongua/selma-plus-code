@@ -118,3 +118,33 @@ bash s-vit/fot_transfer/run_g2_cifar100.sh fozo
 ```bash
 bash s-vit/fot_transfer/run_g2_cifar100.sh fozo-status
 ```
+
+### CIFAR-100 冻结特征诊断
+
+本实验评估随机初始化的 100 类线性头。每个种子共用相同的初始分类头和每轮批次顺序，保留各分片末尾的小批。三组新实验都冻结骨干，BS=4，5 轮共 50,010 步。比较第 5 轮固定验证集的 Top-1 和 CE，同时报告第 0 至 5 轮的准确率。种子为 20261107、20261108、20261109。
+
+| 组别 | 冻结骨干 | 分类头优化方法 | 学习率 | 数据来源 |
+|---|---|---|---:|---|
+| A | 异构 G2 | Adam | 1e-3 | 新训练 |
+| B | 异构 G2 | 一阶 SGD，无动量 | 1e-4 | 新训练 |
+| C | 异构 G2 | FOZO Head | 1e-4 | 已有报告 |
+| D | 异构 G2 | LOZO Head | 1e-4 | 已有报告 |
+| E | 原始 ImageNet-21K ViT-B/16 | Adam | 1e-3 | 新训练 |
+
+在服务器的仓库根目录执行。原始权重默认从 `~/home/models/ViT-B_16.npz` 读取，可用 `VIT21K_CHECKPOINT` 指定。G2 使用与 FOZO 相同的 `HATTN_IN_OUT` 和特征蒸馏权重。
+
+```bash
+export CUDA_VISIBLE_DEVICES=0
+bash s-vit/fot_transfer/run_g2_cifar100.sh diagnose-smoke &&
+bash s-vit/fot_transfer/run_g2_cifar100.sh diagnose
+```
+
+同一目录下另开终端查看正式进度。
+
+```bash
+bash s-vit/fot_transfer/run_g2_cifar100.sh diagnose-status
+```
+
+两套骨干各提取一次 40,000 张训练图和 5,000 张验证图的最终 CLS 特征。缓存包含明文特征及标签，约 265 MiB，保存在 `$G2_CIFAR100_OUT/diagnose-v1/`。正式报告为同目录的 `report.json`，冒烟测试独立写到 `diagnose-smoke-v1/`。默认使用 GPU 按 16 张提取，分类头在 CPU 上以 FP32 训练。原命令重启可复用已完成的特征分片和已跑完的组别与种子，未完成的单个种子从头训练。脚本仅在 `fozo-random-5ep-v1/report.json` 已完成且权重、划分、种子、训练配置等匹配时引入 C、D 的末步结果。
+
+重点看 B−C 和 E−A 的逐种子差值。B−C 反映当前训练预算下精确梯度与单方向估计的差距，缓存提取批量和计算设备不同可能带来微小浮点差异。E−A 反映两套骨干在相同 Adam 设置下的迁移表现差距，包含结构替换、蒸馏和 G2 转换的综合影响。A−B 同时改变优化器和学习率。各组结果均限于明文验证集。
