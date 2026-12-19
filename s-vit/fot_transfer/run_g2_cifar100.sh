@@ -19,8 +19,10 @@ case "$stage" in
         exec python -u -m fot_transfer.g2_cifar100_diagnose "$stage" \
             --student "$src/train-feature" --output "$out" --archive "$archive" --splits "$splits" \
             --checkpoint "${VIT21K_CHECKPOINT:-$base/models/ViT-B_16.npz}" "$@" ;;
+    multiq|multiq-smoke|multiq-status)
+        exec python -u -m fot_transfer.g2_cifar100_multiq "$stage" --output "$out" "$@" ;;
     fozo|fozo-smoke|fozo-status) ;;
-    *) echo "usage: bash run_g2_cifar100.sh prepare|fozo-smoke|fozo|fozo-status|diagnose-smoke|diagnose|diagnose-status" >&2; exit 2 ;;
+    *) echo "usage: bash run_g2_cifar100.sh prepare|fozo-smoke|fozo|fozo-status|diagnose-smoke|diagnose|diagnose-status|multiq-smoke|multiq|multiq-status" >&2; exit 2 ;;
 esac
 exec python -u -m fot_transfer.g2_fozo "$stage" --epochs 5 --run-name fozo-random-5ep-v1 "$@" \
     --dataset cifar100 --student "$src/train-feature" --output "$out" \
