@@ -276,3 +276,24 @@ bash s-vit/fot_transfer/run_g2_cifar100.sh logits-status
 每组每种子 5 轮共处理 200,000 个训练样本，分类头批前向 50,010 次。每个零阶组另有 2q × 50,010 次本地差分批损失计算，H、I 无差分查询。验证不计入这些数字。明文试验未实现秘密共享的向量更新，也未测量 MPC 时间或通信量。
 
 正式报告为 `$G2_CIFAR100_OUT/logits-v1/report.json`。每轮保存权重和 Adam 状态，重跑同一命令从最近完整轮次恢复。冒烟测试仅用首个种子和各训练分片前 5 张图，单独保存到 `logits-smoke-v1/`。
+
+### CIFAR-100 输出空间双边差分 + Adam
+
+在已完成 `logits` 的机器上沿用相同的设备和 `G2_CIFAR100_OUT`。先验证入口，再运行三种子明文实验。
+
+```bash
+export CUDA_VISIBLE_DEVICES=0
+bash s-vit/fot_transfer/run_g2_cifar100.sh logits-adam-smoke &&
+bash s-vit/fot_transfer/run_g2_cifar100.sh logits-adam
+```
+
+查看进度和末轮配对结果。
+
+```bash
+bash s-vit/fot_transfer/run_g2_cifar100.sh logits-adam-status
+```
+
+- 正式实验只读 `diagnose-v1` 的 G2 特征和 `logits-v1/report.json` 的对照结果。每个种子从与前次相同的随机分类头开始，复用样本顺序及每个样本的高斯方向生成规则。只训练 q=1、4、8、16、32、64 的 Logits-ZO + Adam，各组独立维护分类头及 Adam 状态。
+- 延续 BS=4、σ=1e-3、5 轮、每种子每组 50,010 个分类头批前向和 2q × 50,010 次本地差分批损失计算。Adam 与精确输出梯度 Adam 使用相同的学习率 1e-3、β=(0.9, 0.999)、ε=1e-8 和零权重衰减。无新增骨干前向，不读取官方测试集。
+- 主要比较第 5 轮三种子平均验证 Top-1 相对精确 Adam 的差距。另报告同 q 下相对上一轮 SGD 的配对差，后者学习率为 3e-3，差异同时包含优化器和学习率变化。列出末轮均值达到 80%、82%、84% 的最小已测 q。
+- 正式报告位于 `$G2_CIFAR100_OUT/logits-adam-v1/report.json`。中断后重跑正式命令从最近完整轮次恢复。冒烟测试在 `logits-adam-smoke-v1/` 单独运行单种子、15 张训练图和 1 轮，不参与比较。

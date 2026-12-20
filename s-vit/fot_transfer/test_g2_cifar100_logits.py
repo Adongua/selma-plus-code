@@ -113,3 +113,69 @@ class LogitsTests(unittest.TestCase):
             path.write_text(json.dumps(report))
             with self.assertRaises(ValueError):
                 fx.reference(path, cfg)
+
+    def test_batched_adam_matches_independent_optimizers(self):
+        cfg, data = fixture()
+        cfg.update(format=fx.ADAM_FORMAT, smoke=True)
+        seed = cfg['seeds'][0]
+        with TemporaryDirectory() as td, redirect_stdout(StringIO()):
+            root = Path(td)
+            with patch.object(fx, 'exact_slopes', side_effect=AssertionError):
+                fx.train_seed(root, dict(config=cfg, runs={}), data, data['val'], seed)
+            initial = torch.load(root/f'{seed}-epoch-0.pt', weights_only=True)['heads']
+            last = torch.load(root/f'{seed}-epoch-2.pt', weights_only=True)
+            self.assertEqual(len(initial), len(fx.QS))
+            params = list(initial.unbind())
+            optimizers = [torch.optim.Adam([p], lr=.001) for p in params]
+            for epoch in (1, 2):
+                gen = torch.Generator().manual_seed(seed*1000+epoch)
+                for _, x, y in epoch_batches(data, epoch, 4, seed):
+                    u = torch.randn(64, len(y), 100, generator=gen)
+                    grad = fx.gradients(initial, x, y, u, fx.plan('cpu'))
+                    for p, opt, g in zip(params, optimizers, grad):
+                        p.grad = g
+                        opt.step()
+            torch.testing.assert_close(initial, last['heads'])
+            for key in ('exp_avg', 'exp_avg_sq'):
+                expected = torch.stack([o.state[p][key] for o, p in zip(optimizers, params)])
+                torch.testing.assert_close(expected, last['adam']['state'][0][key])
+
+    def test_matched_adam_panel_resume_and_reference(self):
+        cfg, data = fixture()
+        cfg.update(format='g2_cifar100_logits_v1', lr=fx.LR, qs=list(fx.QS), adam_lr=.001)
+        new = dict(cfg, format=fx.ADAM_FORMAT, lr=.001)
+        with TemporaryDirectory() as td, redirect_stdout(StringIO()) as stream:
+            old, root = Path(td)/'logits-v1', Path(td)/'logits-adam-v1'
+            fx.panel(old, cfg, data, {})
+            prior = old/'report.json'
+            previous = prior.read_bytes()
+            controls = fx.sgd_reference(prior, cfg)
+            with self.assertRaisesRegex(ValueError, 'matching'):
+                fx.sgd_reference(prior, dict(cfg, device='cuda'))
+            fx.panel(root, new, data, controls)
+            self.assertIn('较精确 Adam', stream.getvalue())
+            self.assertIn('较同 q SGD', stream.getvalue())
+            self.assertEqual(prior.read_bytes(), previous)
+            path = root/'report.json'
+            r = json.loads(path.read_text())
+            self.assertEqual(r['status'], 'completed')
+            seed = str(fx.SEEDS[0])
+            end = r['runs'][seed].pop()
+            self.assertEqual(set(end['scores']), set(fx.ZO_NAMES))
+            for name in fx.ZO_NAMES:
+                for key in ('local_loss_queries', 'head_forwards'):
+                    self.assertEqual(end['scores'][name][key], controls[seed][-1][name][key])
+            expected = torch.load(root/end['file'], weights_only=True)
+            r['status'] = 'running'
+            path.write_text(json.dumps(r))
+            with patch.object(fx, 'gradients', wraps=fx.gradients) as updates:
+                fx.panel(root, new, data, controls)
+            self.assertEqual(updates.call_count, 6)
+            actual = torch.load(root/end['file'], weights_only=True)
+            for key in ('heads', 'adam'):
+                torch.testing.assert_close(expected[key], actual[key], rtol=0, atol=0)
+            bad = json.loads(previous)
+            bad['runs'][seed][-1]['scores']['zo4']['local_loss_queries'] += 1
+            prior.write_text(json.dumps(bad))
+            with self.assertRaisesRegex(ValueError, 'query count'):
+                fx.sgd_reference(prior, cfg)

@@ -18,7 +18,9 @@ from .g2_cifar100_diagnose import BS, SPLITS
 from .g2_fozo import SEEDS, initialize, score
 
 QS = (1, 4, 8, 16, 32, 64)
-NAMES = tuple(f'zo{q}' for q in QS) + ('exact_sgd', 'exact_adam')
+ZO_NAMES = tuple(f'zo{q}' for q in QS)
+NAMES = ZO_NAMES + ('exact_sgd', 'exact_adam')
+ADAM_FORMAT = 'g2_cifar100_logits_adam_v1'
 LR, ADAM_LR, SIGMA = .003, .001, .001
 
 
@@ -43,6 +45,28 @@ def reference(path, cfg):
                 raise ValueError('Unexpected E64 budget')
             rows.setdefault(str(epoch), []).append(r['top1'])
     return rows
+
+
+def sgd_reference(path, expected):
+    """Read matched validation metrics only. Never warm-start from a trained SGD head."""
+    prior = json.loads(path.read_text())
+    if prior['status'] != 'completed' or prior['config'] != expected:
+        raise ValueError(f'Expected completed logits-v1 with matching features, device and settings: {path}')
+    controls = {}
+    for seed in expected['seeds']:
+        rows = prior['runs'][str(seed)]
+        if len(rows) != expected['epochs']+1:
+            raise ValueError(f'Incomplete logits-v1 history for {seed}')
+        for epoch, row in enumerate(rows):
+            steps = epoch * expected['steps_per_epoch']
+            if (row['epoch'], row['step'], row['samples']) != (epoch, steps, epoch*expected['samples_per_epoch']):
+                raise ValueError(f'Unexpected logits-v1 step count for {seed}')
+            for name, q in zip(NAMES, (*QS, 0, 0)):
+                s = row['scores'][name]
+                if (s['head_forwards'], s['local_loss_queries']) != (steps, 2*q*steps):
+                    raise ValueError(f'Unexpected logits-v1 query count for {seed} {name}')
+        controls[str(seed)] = [row['scores'] for row in rows]
+    return controls
 
 
 def plan(device):
@@ -75,9 +99,10 @@ def exact_slopes(logits, y):
 def gradients(heads, x, y, directions, layout):
     # x includes a trailing one, so this also updates the bias.
     logits = F.linear(x, heads.flatten(0, 1)).view(len(x), *heads.shape[:2]).transpose(0, 1)
-    zo = logit_slopes(logits[:-2], y, directions, layout)
-    exact = exact_slopes(logits[-2:], y)
-    return torch.cat((zo, exact)).transpose(1, 2) @ x / len(y)
+    slopes = logit_slopes(logits[:len(QS)], y, directions, layout)
+    if len(heads) == len(NAMES):
+        slopes = torch.cat((slopes, exact_slopes(logits[len(QS):], y)))
+    return slopes.transpose(1, 2) @ x / len(y)
 
 
 def measure(heads, val, step):
@@ -92,6 +117,8 @@ def measure(heads, val, step):
 def train_seed(root, report, data, val, seed):
     cfg = report['config']
     device = cfg['device']
+    zo_adam = cfg.get('format') == ADAM_FORMAT
+    names = ZO_NAMES if zo_adam else NAMES
     rows = report['runs'].setdefault(str(seed), [])
     step = samples = 0
     if rows:
@@ -109,8 +136,9 @@ def train_seed(root, report, data, val, seed):
         spec = dict(dim=val.x.shape[1], classes=100)
         init = initialize(spec, dict(head_std=cfg['head_std'], tokens=3, prompt_std=0.),
                           seed, device)['fozo_head']
-        heads = torch.cat((init['weight'], init['bias'][:, None]), 1).repeat(len(NAMES), 1, 1)
-    adam_head = heads[-1]
+        heads = torch.cat((init['weight'], init['bias'][:, None]), 1).repeat(len(names), 1, 1)
+    # Adam is elementwise and all q arms take one step per batch.
+    adam_head = heads if zo_adam else heads[-1]
     adam = torch.optim.Adam([adam_head], lr=ADAM_LR)
     if rows:
         adam.load_state_dict(state['adam'])
@@ -122,8 +150,11 @@ def train_seed(root, report, data, val, seed):
                 x, y = x.to(device), y.to(device)
                 u = torch.randn(max(QS), len(y), heads.shape[1], device=device, generator=gen)
                 grad = gradients(heads, x, y, u, layout)
-                heads[:-1].add_(grad[:-1], alpha=-LR)
-                adam_head.grad = grad[-1]
+                if zo_adam:
+                    adam_head.grad = grad
+                else:
+                    heads[:-1].add_(grad[:-1], alpha=-LR)
+                    adam_head.grad = grad[-1]
                 adam.step()
                 step += 1
                 samples += len(y)
@@ -136,6 +167,11 @@ def train_seed(root, report, data, val, seed):
         if step != epoch*cfg['steps_per_epoch'] or samples != epoch*cfg['samples_per_epoch']:
             raise ValueError('Training sample/step mismatch')
         scores = measure(heads, val, step)
+        if zo_adam and not cfg['smoke'] and epoch == 0:
+            old = report['reference'][str(seed)][0]
+            if any(scores[k]['correct'] != old[k]['correct'] or
+                   abs(scores[k]['loss']-old[k]['loss']) > 1e-5 for k in names):
+                raise ValueError(f'Initial classifier differs from logits-v1 for seed {seed}')
         path = root/f'{seed}-epoch-{epoch}.pt'
         save(path, dict(config=cfg, seed=seed, epoch=epoch, heads=heads.cpu(), adam=adam.state_dict()))
         rows.append(dict(epoch=epoch, step=step, samples=samples, scores=scores,
@@ -146,14 +182,45 @@ def train_seed(root, report, data, val, seed):
              top1={k: v['top1'] for k, v in scores.items()})
 
 
+def compare_adam(report, runs, n):
+    cfg = report['config']
+    scores = [run[n-1]['scores'] for run in runs]
+    print(f'第 {n-1} 轮 | 每组每种子分类头批前向 {runs[0][n-1]["step"]} | 配对差按种子顺序，单位 pp')
+    controls = [report['reference'][str(seed)][n-1] for seed in cfg['seeds']] if not cfg['smoke'] else []
+    if controls:
+        for key in ('exact_sgd', 'exact_adam'):
+            print(f"{key} Top-1 {statistics.mean(s[key]['top1'] for s in controls):.2%} "
+                  f"CE {statistics.mean(s[key]['loss'] for s in controls):.6f}")
+    final = {}
+    for q, name in zip(QS, ZO_NAMES):
+        values = [s[name]['top1'] for s in scores]
+        final[q] = statistics.mean(values)
+        sd = f' ± {statistics.stdev(values):.2%}' if len(values) > 1 else ''
+        ce = statistics.mean(s[name]['loss'] for s in scores)
+        line = (f"Adam q={q:2d} 本地差分批查询 {scores[0][name]['local_loss_queries']} | "
+                f"Top-1 {final[q]:.2%}{sd} CE {ce:.6f}")
+        if controls:
+            for key, label in ((name, '同 q SGD'), ('exact_adam', '精确 Adam')):
+                delta = [100*(v-c[key]['top1']) for v, c in zip(values, controls)]
+                line += f' | 较{label} {statistics.mean(delta):+.3f} pp {[round(d, 2) for d in delta]}'
+        print(line)
+    if report['status'] == 'completed':
+        for target in (.80, .82, .84):
+            hits = [q for q in QS if final[q] >= target]
+            print(f'末轮平均达到 {target:.0%} 的最小已测 q', min(hits) if hits else '未达到')
+
+
 def show(report):
     cfg = report['config']
-    print('CIFAR-100 logits', report['status'], '| 种子', cfg['seeds'], '| 新增骨干前向 0')
+    zo_adam = cfg.get('format') == ADAM_FORMAT
+    print('CIFAR-100', 'logits-adam' if zo_adam else 'logits', report['status'],
+          '| 种子', cfg['seeds'], '| 新增骨干前向 0')
     for key in ('progress', 'error'):
         if key in report:
             print(key, report[key])
-    for epoch, values in report.get('reference', {}).items():
-        print(f'旧 FOZO E64 第 {epoch} 轮 | Top-1 {statistics.mean(values):.2%}')
+    if not zo_adam:
+        for epoch, values in report.get('reference', {}).items():
+            print(f'旧 FOZO E64 第 {epoch} 轮 | Top-1 {statistics.mean(values):.2%}')
     runs = [report['runs'].get(str(s), []) for s in cfg['seeds']]
     for seed, rows in zip(cfg['seeds'], runs):
         if rows:
@@ -164,10 +231,12 @@ def show(report):
         return
     print('共同完成轮次的平均 Top-1（含初始）')
     final = {}
-    for name in NAMES:
+    for name in (ZO_NAMES if zo_adam else NAMES):
         curve = [statistics.mean(rows[i]['scores'][name]['top1'] for rows in runs) for i in range(n)]
         print(name, ' '.join(f'{v:.2%}' for v in curve))
         final[name] = curve[-1]
+    if zo_adam:
+        return compare_adam(report, runs, n)
     print(f'第 {n-1} 轮 | 每组每种子分类头批前向 {runs[0][n-1]["step"]} | 差值按种子顺序，单位 pp')
     for name in NAMES:
         scores = [rows[n-1]['scores'] for rows in runs]
@@ -214,13 +283,14 @@ def panel(root, cfg, data, baseline):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('stage', choices=['logits', 'logits-smoke', 'logits-status'])
+    parser.add_argument('stage', choices=[name+suffix for name in ('logits', 'logits-adam')
+                                          for suffix in ('', '-smoke', '-status')])
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--device', choices=['cpu', 'cuda'], default='cuda')
     args = parser.parse_args()
-    smoke = args.stage == 'logits-smoke'
-    root = args.output/('logits-smoke-v1' if smoke else 'logits-v1')
-    if args.stage == 'logits-status':
+    smoke = args.stage.endswith('-smoke')
+    root = args.output/(args.stage.removesuffix('-status')+'-v1')
+    if args.stage.endswith('-status'):
         path = root/'report.json'
         if not path.exists():
             print('未找到正式报告', path)
@@ -235,7 +305,11 @@ def main():
                head_std=.001, batch_size=BS, qs=list(QS), lr=LR, adam_lr=ADAM_LR,
                sigma=SIGMA, official_test_read=False, samples_per_epoch=sum(sizes),
                steps_per_epoch=sum(math.ceil(n/BS) for n in sizes))
-    baseline = {} if smoke else reference(args.output/'lr-length-v1'/'report.json', cfg)
+    if args.stage.startswith('logits-adam'):
+        baseline = {} if smoke else sgd_reference(args.output/'logits-v1'/'report.json', cfg)
+        cfg.update(format=ADAM_FORMAT, lr=ADAM_LR, optimizer='Adam', betas=[.9, .999], eps=1e-8)
+    else:
+        baseline = {} if smoke else reference(args.output/'lr-length-v1'/'report.json', cfg)
     panel(root, cfg, data, baseline)
 
 
