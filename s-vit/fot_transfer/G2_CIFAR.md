@@ -92,6 +92,26 @@ bash s-vit/fot_transfer/run_g2_cifar.sh fozo-status
 - 默认 BS=4，每种子 1 轮，保留小批。三个种子按 0、400、1,200、2,400、4,800、7,200、10,002 步分段推进。每种子每组最终有 20,004 次训练损失查询。先比较各自末步对第 0 步的增益，再看联合组与 FOZO 单头的配对差。联合组移除提示的结果衡量同一分类头推理时对提示的依赖。它与单头独立训练对照的含义不同。
 - 默认结果在 `~/home/tmp/hattn-b16-feature-g2-cifar10-v1/fozo-random-v1/`。每个验证点保存小型权重和报告，冒烟测试写入独立的 `smoke/`。原命令可从最近一次完整验证恢复，已完成的组会跳过。一次只启动一个训练进程。修改轮数或批量时使用新的 `--run-name`，例如 `fozo --epochs 2 --run-name fozo-random-2ep`，查看时也传相同的 `--run-name`。验证时打印范围检查结果，不代表已验证 MPC。
 
+## CIFAR-10 精确输出梯度 + Adam
+
+本组与 CIFAR-100 的 `logits-v1` 中 `exact_adam` 对齐。冻结 G2，按三个训练分片和一个验证分片提取 FP32 CLS 特征。首次正式运行共提取 45,000 张，缓存约 132 MiB，含明文特征及标签，仅用于明文实验。旧 `probe` 只使用公开图训练，不能用其分类头接续本实验。这里不使用公开图，不读取测试集。
+
+```bash
+export CUDA_VISIBLE_DEVICES=0
+bash s-vit/fot_transfer/run_g2_cifar.sh exact-adam-smoke &&
+bash s-vit/fot_transfer/run_g2_cifar.sh exact-adam
+```
+
+在相同环境下查看特征提取进度、数值越界、各种子结果和逐轮均值。
+
+```bash
+bash s-vit/fot_transfer/run_g2_cifar.sh exact-adam-status
+```
+
+分类头权重按标准差 0.001 随机初始化，偏置为零。使用三个种子 20261107、20261108、20261109，BS=4，每轮 10,002 步。输出梯度为 softmax 概率减独热标签，按实际批大小平均分类头梯度。Adam 学习率 0.001，β=(0.9, 0.999)，ε=1e-8，无权重衰减。主结果取第 5 轮的验证 Top-1 均值和样本标准差。
+
+正式结果保存到 `$G2_CIFAR_OUT/exact-adam-v1/` 的 `report.json` 及 `summary.md`。原命令可复用完整特征分片和已保存的整轮检查点。冒烟测试单独使用 `exact-adam-smoke-v1/`，每个训练分片取 5 张，验证 40 张，训练一个种子一轮。
+
 ## CIFAR-100 随机分类头与提示联合训练
 
 沿用 CIFAR-10 五轮实验的 G2 骨干、三个种子和三组更新方法。分类头扩展到 100 个细分类，单头更新 76,900 个参数，联合组更新 79,204 个参数。每类 500 张训练图中，400 张用于微调，50 张用于验证，50 张留作公开集，本轮不使用。官方测试集不参与训练和选模。
