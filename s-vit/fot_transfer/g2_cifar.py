@@ -31,8 +31,8 @@ class Images(CifarData):
 
 
 def load_source(path, smoke, *, classes=10):
-    if classes not in (10, 100):
-        raise ValueError('expected CIFAR-10 or CIFAR-100')
+    if classes not in (10, 100, 200):
+        raise ValueError('expected CIFAR-10, CIFAR-100 or Tiny-ImageNet')
     report = json.loads((path / 'distill.json').read_text())
     src = report['source']
     comparison = src.get('comparison', {})

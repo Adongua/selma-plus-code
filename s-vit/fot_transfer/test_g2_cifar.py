@@ -39,6 +39,13 @@ class TransferTests(unittest.TestCase):
             self.assertEqual(w100['head.bias'].shape, (100,))
             self.assertNotEqual(m100['backbone'], meta['backbone'])
             self.assertEqual(c100['blocks'], spec['blocks'])
+            tiny, w200, m200 = transfer.load_source(root, True, classes=200)
+            self.assertEqual(tiny['blocks'], spec['blocks'])
+            self.assertNotEqual(m200['backbone'], m100['backbone'])
+            self.assertEqual(w200['head.weight'].shape, (200, 768))
+            self.assertEqual(w200['head.bias'].shape, (200,))
+            with self.assertRaisesRegex(ValueError, 'unsupported'):
+                layout(paths, 200)
             self.assertEqual(meta['gelu_mu'][0], meta['gelu_mu'][1]*.75)
             self.assertEqual(meta['gelu_mu'][-1], meta['gelu_mu'][0])
             self.assertEqual(tuple(weights['head.weight'].shape), (10, 768))

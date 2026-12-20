@@ -1,4 +1,4 @@
-"""Frozen G2 CIFAR-10 probe paired with the CIFAR-100 exact Adam control."""
+"""Frozen G2 CIFAR-10 and Tiny-ImageNet probes paired with the CIFAR-100 exact Adam control."""
 import argparse
 import json
 import math
@@ -39,7 +39,7 @@ def train_seed(root, report, data, seed, progress):
         head = state['head'].to(device)
         steps, samples = last['step'], last['train_samples']
     else:
-        spec = dict(dim=data['val'].x.shape[1], classes=10)
+        spec = dict(dim=data['val'].x.shape[1], classes=cfg.get('classes', 10))
         init = initialize(spec, dict(head_std=cfg['head_std'], tokens=3, prompt_std=0.),
                           seed, device)['fozo_head']
         head = torch.cat((init['weight'], init['bias'][:, None]), 1)
@@ -74,7 +74,7 @@ def train_seed(root, report, data, seed, progress):
 def summary(report):
     cfg = report['config']
     runs = [report['runs'].get(str(seed), []) for seed in cfg['seeds']]
-    lines = [f"CIFAR-10 exact Adam | {report['status']} | BS={BS} | lr={cfg['lr']:g}"]
+    lines = [f"{cfg.get('dataset', 'CIFAR-10')} exact Adam | {report['status']} | BS={BS} | lr={cfg['lr']:g}"]
     for key in ('progress', 'error'):
         if key in report:
             lines.append(f"{key} {report[key]}")
@@ -105,24 +105,32 @@ def run(args):
         print(summary(json.loads(path.read_text())) if path.exists() else f'未找到正式报告 {path}')
         return
     torch.set_float32_matmul_precision('highest')
-    spec, params, images, meta = prepare(args, smoke)
+    tiny = getattr(args, 'dataset', 'cifar10') == 'tiny-imagenet'
+    if tiny:
+        from .tiny_imagenet import prepare_tiny
+        spec, params, images, meta = prepare_tiny(args, smoke)
+    else:
+        spec, params, images, meta = prepare(args, smoke)
     if smoke:
         for name in SPLITS[:-1]:
             images[name].indices = images[name].indices[:5]
     sizes = [len(images[k]) for k in SPLITS[:-1]]
-    if not smoke and (sizes != [13334, 13333, 13333] or len(images['val']) != 5000):
-        raise ValueError('Unexpected CIFAR-10 split')
+    expected = [26667, 26667, 26666, 10000] if tiny else [13334, 13333, 13333, 5000]
+    if not smoke and sizes + [len(images['val'])] != expected:
+        raise ValueError('Unexpected train/validation split')
     cfg = dict(format='g2_cifar10_exact_adam_v1', meta=meta, device=args.device, smoke=smoke,
                seeds=list(SEEDS[:1] if smoke else SEEDS), epochs=1 if smoke else 5,
                lr=ADAM_LR, head_std=.001, batch_size=BS, eval_batch=args.eval_batch,
                steps_per_epoch=sum(math.ceil(n/BS) for n in sizes), samples_per_epoch=sum(sizes),
                official_test_read=False, public_head_used=False)
+    if tiny:
+        cfg.update(format='g2_tiny_imagenet_exact_adam_v1', dataset='Tiny-ImageNet', classes=200)
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
     report = dict(config=cfg, features={}, runs={})
     if path.exists():
         report = json.loads(path.read_text())
         if report['config'] != cfg:
-            raise ValueError('Changed inputs or settings. Choose a new G2_CIFAR_OUT.')
+            raise ValueError('Changed inputs or settings. Choose a new output directory.')
         if report['status'] in ('completed', 'smoke_only'):
             print(summary(report))
             return
@@ -158,6 +166,7 @@ def run(args):
 if __name__ == '__main__':
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('stage', choices=['exact-adam', 'exact-adam-smoke', 'exact-adam-status'])
+    p.add_argument('--dataset', choices=['cifar10', 'tiny-imagenet'], default='cifar10')
     for key in ('student', 'archive', 'splits', 'output'):
         p.add_argument('--'+key, type=Path, required=True)
     p.add_argument('--device', choices=['cpu', 'cuda'], default='cuda')

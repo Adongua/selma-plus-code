@@ -16,7 +16,9 @@ IMAGENET_FORMAT = 'vit21k_hattention_imagenet1k_v1'
 IMAGENET_G2_FORMAT = 'vit21k_hattention_imagenet1k_layer_g2_v1'
 CIFAR_G2_FORMAT = 'vit21k_hattention_cifar10_layer_g2_v1'
 CIFAR100_G2_FORMAT = 'vit21k_hattention_cifar100_layer_g2_v1'
-G2_FORMATS = {10: CIFAR_G2_FORMAT, 100: CIFAR100_G2_FORMAT, 1000: IMAGENET_G2_FORMAT}
+TINY_IMAGENET_G2_FORMAT = 'vit21k_hattention_tiny_imagenet200_layer_g2_v1'
+G2_FORMATS = {10: CIFAR_G2_FORMAT, 100: CIFAR100_G2_FORMAT, 200: TINY_IMAGENET_G2_FORMAT,
+              1000: IMAGENET_G2_FORMAT}
 PATHS = ('rsa', 'lsa', 'mixer')
 
 
@@ -26,7 +28,7 @@ def round_q17(value):
 
 
 def layout(paths, classes=10, *, gelu_mus=None):
-    if classes not in G2_FORMATS or (classes == 100 and gelu_mus is None):
+    if classes not in G2_FORMATS or (classes in (100, 200) and gelu_mus is None):
         raise ValueError('unsupported number of classes')
     if len(paths) != 12 or any(len(row) != 12 or set(row) - set(PATHS) for row in paths):
         raise ValueError('expected 12 layers of 12 fixed hAttention heads')
