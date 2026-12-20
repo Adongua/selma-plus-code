@@ -6,8 +6,9 @@ from .secure import check_secret, negative_bit, precision, project_nonnegative
 
 
 class SecretVectorAdam:
-    def __init__(self, config, *, allow_numerical_failure=False, span=None):
+    def __init__(self, config, *, allow_numerical_failure=False, span=None, corrected_moments=False):
         self.config = config.validate()
+        self.corrected_moments = corrected_moments
         self.allow_numerical_failure = allow_numerical_failure
         self.numerical_failures = []
         self.span = span or (lambda site: nullcontext())
@@ -29,12 +30,24 @@ class SecretVectorAdam:
             self.step += 1
             self.check(gradient, p.c_bound, 'adam.gradient')
         with self.span('moments'):
-            if self.m is None:
-                self.m, self.v = gradient * 0, gradient * 0
-            self.m = p.beta1*self.m + (1-p.beta1)*gradient
-            self.v = p.beta2*self.v + (1-p.beta2)*gradient.square()
-            mh = self.m / (1-p.beta1**self.step)
-            vh = self.v / (1-p.beta2**self.step)
+            if self.corrected_moments:
+                # Maintain the bias-corrected averages directly. In Q24,
+                # forming .001*g^2 before bias correction loses small gradients.
+                if self.step == 1:
+                    self.m, self.v = gradient, gradient.square()
+                else:
+                    a = (1-p.beta1)/(1-p.beta1**self.step)
+                    b = (1-p.beta2)/(1-p.beta2**self.step)
+                    self.m = self.m + a*(gradient-self.m)
+                    self.v = self.v + b*(gradient.square()-self.v)
+                mh, vh = self.m, self.v
+            else:
+                if self.m is None:
+                    self.m, self.v = gradient * 0, gradient * 0
+                self.m = p.beta1*self.m + (1-p.beta1)*gradient
+                self.v = p.beta2*self.v + (1-p.beta2)*gradient.square()
+                mh = self.m / (1-p.beta1**self.step)
+                vh = self.v / (1-p.beta2**self.step)
         # The sign is Q0; multiplying by it keeps Q24 without a truncation,
         # avoiding a fresh negative rounding error on exact zero entries.
         with self.span('variance_check'):
