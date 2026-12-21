@@ -23,7 +23,10 @@ class SecretVectorAdam:
                 raise
             self.numerical_failures.append({'step': self.step, 'site': site})
 
-    def update(self, parameters, gradient):
+    def update(self, parameters, gradient, *, pool_squares=None, expand_inverse=None):
+        # Optional pooled moments for the G2 row-Adam diagnostic only.
+        if (pool_squares is None) != (expand_inverse is None) or (pool_squares and not self.corrected_moments):
+            raise ValueError('pooled second moments require corrected moments and inverse expansion')
         p = self.config
         with self.span('gradient_check'):
             gradient = precision(gradient, 24)
@@ -31,15 +34,16 @@ class SecretVectorAdam:
             self.check(gradient, p.c_bound, 'adam.gradient')
         with self.span('moments'):
             if self.corrected_moments:
+                squares = gradient.square() if pool_squares is None else pool_squares(gradient)
                 # Maintain the bias-corrected averages directly. In Q24,
                 # forming .001*g^2 before bias correction loses small gradients.
                 if self.step == 1:
-                    self.m, self.v = gradient, gradient.square()
+                    self.m, self.v = gradient, squares
                 else:
                     a = (1-p.beta1)/(1-p.beta1**self.step)
                     b = (1-p.beta2)/(1-p.beta2**self.step)
                     self.m = self.m + a*(gradient-self.m)
-                    self.v = self.v + b*(gradient.square()-self.v)
+                    self.v = self.v + b*(squares-self.v)
                 mh, vh = self.m, self.v
             else:
                 if self.m is None:
@@ -70,5 +74,7 @@ class SecretVectorAdam:
         with self.span('reciprocal_check'):
             self.check(denominator*inverse-1, .02, 'adam.reciprocal_residual')
         with self.span('parameter_update'):
+            if expand_inverse is not None:
+                inverse = expand_inverse(inverse)
             bits = parameters._tensor.encoder.scale.bit_length() - 1
             return parameters - precision(p.lr*mh*inverse, bits)

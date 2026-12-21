@@ -17,10 +17,11 @@ from training.core import ZOConfig
 from training.first_order_adam import SecretVectorAdam
 from training.model import fixture, forward_prefix
 from training.run import public_owner_error
-from training.secure import SecretOps, open_to, precision
+from training.secure import SecretOps, check_secret, open_to, precision
 from training.step_benchmark import StepBenchmark
 from training.trace import ProgressTrace
 from .g2_fozo import initialize
+from .g2_row_adam import PlainRowAdam, batch_gram, contract, expand_row, owner_products, row_squares
 from .g2_cifar100_logits import exact_slopes
 
 OWNER = 1
@@ -93,17 +94,24 @@ def inputs(a):
     return spec, weights, image, labels, features, meta
 
 
-def plain_curve(x, y, head, steps, eps):
+def plain_curve(x, y, head, steps, eps, row=False):
     h = head.clone().double()
     x = F.pad(x.double(), (0, 1), value=1.)
-    adam = torch.optim.Adam([h], lr=CONFIG.lr, betas=(CONFIG.beta1, CONFIG.beta2), eps=eps)
+    if row:
+        from dataclasses import replace
+        adam = PlainRowAdam(replace(CONFIG, epsilon=eps))
+    else:
+        adam = torch.optim.Adam([h], lr=CONFIG.lr, betas=(CONFIG.beta1, CONFIG.beta2), eps=eps)
     losses = []
     for step in range(steps+1):
         logits = x @ h.T
         losses.append(F.cross_entropy(logits, y).item())
         if step < steps:
             h.grad = exact_slopes(logits[None], y)[0].T @ x / len(y)
-            adam.step()
+            if row:
+                h = adam.update(h, h.grad)
+            else:
+                adam.step()
     return losses
 
 
@@ -133,6 +141,8 @@ def average(rows):
 
 def summary(r):
     lines = [f"{r['mode']} / {r['dataset']} | {r['status']} | BS={r['batch_size']} | Adam ε={r['epsilon']}"]
+    if r.get('adam_mode', 'coordinate') != 'coordinate':
+        lines.append(f"mode {r['adam_mode']} | plain CE = row Adam | ε=1e-8 = coordinate Adam")
     for row in r['curve']:
         lines.append('step {step} | MPC CE {mpc:.6f} | plain CE {plain:.6f} | '
                      'plain ε=1e-8 CE {original:.6f} | abs gap {gap:.6f}'.format(**row))
@@ -155,6 +165,10 @@ def summary(r):
 @torch.no_grad()
 def run(rank, a, device, crypten, ops, meter, helper=None):
     root = a.output
+    mode = getattr(a, 'adam_mode', 'coordinate')
+    pooled = mode != 'coordinate'
+    if pooled and helper is not None:
+        raise ValueError('row Adam cannot use a trusted helper')
     full = a.mode in ('fixture', 'full')
     def save():
         if rank == 0:
@@ -173,7 +187,7 @@ def run(rank, a, device, crypten, ops, meter, helper=None):
         spec, weights, image, labels, features, meta = inputs(a)
         h = initialize(spec, dict(head_std=.001, tokens=3, prompt_std=0.), SEED, 'cpu')['fozo_head']
         head = torch.cat((h['weight'], h['bias'][:, None]), dim=1)
-        plain = plain_curve(features, labels, head, a.steps, CONFIG.epsilon)
+        plain = plain_curve(features, labels, head, a.steps, CONFIG.epsilon, row=pooled)
         original = plain_curve(features, labels, head, a.steps, 1e-8)
         package[0] = spec, {k: list(v.shape) for k, v in weights.items()}
         report = dict(mode=a.mode, dataset='fixture' if a.mode == 'fixture' else a.dataset,
@@ -184,7 +198,8 @@ def run(rank, a, device, crypten, ops, meter, helper=None):
                       warmup=a.warmup, seed=SEED, lr=CONFIG.lr, epsilon=CONFIG.epsilon,
                       betas=[CONFIG.beta1, CONFIG.beta2], corrected_moments=True, head_bits=24, feature_bits=17,
                       provider=crypten.cfg.mpc.provider, curve=[], steps=[])
-        report.update(trusted_head=helper is not None)
+        report.update(trusted_head=helper is not None, adam_mode=mode,
+                      second_moment_elements=spec['classes']*(2 if pooled else spec['dim']+1))
         if helper is not None:
             report.update(corrected_moments=False, ttp='local IPC, reconstructs full head gradients, FP64 Adam')
         save()
@@ -228,6 +243,10 @@ def run(rank, a, device, crypten, ops, meter, helper=None):
     x = precision(x, 24)
     x = crypten.cat([x, x[:, :1]*0 + 1], dim=1)
     setup['backbone_and_input' if full else 'feature_input'] = meter.finish(start)
+    if mode == 'owner-row':
+        start = meter.start()
+        check_secret(x[:, :-1], 32, 'feature_cache')
+        setup['feature_bound'] = meter.finish(start)
     stages = gather(setup)
     stages['setup_total'] = stages.pop('total')
     if rank == 0:
@@ -255,7 +274,22 @@ def run(rank, a, device, crypten, ops, meter, helper=None):
             grad = g.t().matmul(x)
             local['head_gradient'] = meter.finish(start)
             start = meter.start()
-            if helper is None:
+            if pooled:
+                if mode == 'owner-row':
+                    # Charge the Gram on every update to allow reshuffling across epochs.
+                    gram = batch_gram(x[:, :-1])
+                    payload = None
+                    if rank == OWNER:
+                        rounded = (outcome[1].double()*2**24).round()/2**24
+                        payload = owner_products(rounded)
+                    products = share(payload, (c, bs*bs+1), 24, OWNER)
+                def pool_squares(gradient):
+                    if mode == 'owner-row':
+                        return contract(gram, products, crypten.cat)
+                    return row_squares(gradient, crypten.cat)
+                h = adam.update(h, grad, pool_squares=pool_squares,
+                                expand_inverse=lambda inv: expand_row(inv, d, crypten.cat))
+            elif helper is None:
                 h = adam.update(h, grad)
             else:
                 h, sent, received = exchange(helper, h, grad)
@@ -331,7 +365,12 @@ def main():
     p.add_argument('--status', action='store_true')
     p.add_argument('--public-ttp-gradient', action='store_true',
                    help='public diagnostic only: reveal full classifier gradients to a fourth local process')
+    p.add_argument('--adam-mode', choices=['coordinate', 'direct-row', 'owner-row'], default='coordinate')
     a = p.parse_args()
+    if a.adam_mode != 'coordinate':
+        if a.public_ttp_gradient:
+            p.error('row Adam uses the three existing parties only')
+        a.output = a.output.with_name(a.output.name+'-'+a.adam_mode)
     path = a.output/'report.json'
     if a.status:
         if not path.exists():
