@@ -54,3 +54,20 @@ bash s-vit/fot_transfer/run_g2_mpc.sh synthetic cifar10 --steps 3
 `model_share` 和 `backbone_and_input`（或 `feature_input`）组成一次性的 `setup_total`。后续 `forward` 含分类头前向、logits 定向重构、本地 CE 和输出梯度分享。`head_gradient` 为解析线性层梯度，`optimizer` 为共享 Adam 及其数值检查。`total` 只含这三项。首次处理这批图像的开销可用 setup_total 加报告中 steps[0] 的 total 估计，不要把缓存后的单步时间当作每个新批次的完整前向时间。
 
 时间取每步三方中最慢者，合计先按各方求和再取最大值。wall 含材料准备和同步。online estimate 扣除计量到的提供方与 Ring3 材料生成，属于估计值。通信量按 CrypTen 三方收发计数之和除以二，再加 Ring3 发送量之和。MB 按 10⁶ 字节。排除参考计算、末次评估、统计汇总和直接使用 torch.distributed 的控制消息字节。计量值不代表网卡流量或真实 LAN/WAN 测量。
+
+## Tiny-ImageNet 四行效率表
+
+仅使用同一公开划分的前 4 张图（224×224），模型为 ViT-B/16，分类头为 768→200。使用三张空闲 GPU。在服务器项目目录中执行，已有的 `full-tiny-imagenet/report.json` 可直接复用。
+
+```bash
+conda activate selma-plus
+export CUDA_VISIBLE_DEVICES=0,1,2
+bash s-vit/fot_transfer/run_g2_table.sh baselines
+bash s-vit/fot_transfer/run_g2_table.sh status
+```
+
+- `baselines` 顺序运行 PT、SFT。也可用 `pt` 或 `sft` 单独运行。每组恰好一次三方前向、一次反向、一次 Adam 更新。无预热、额外审计前向或评估。标准 Softmax ViT-B/16 使用 Google ImageNet-21K 的 `ViT-B_16.npz` 和与 G2 同种子同初始化的分类头。Q20、CrypTen LayerNorm、erf GeLU。PT 冻结标准模型及分类头，更新 196×768 个加性提示参数。SFT 更新 85,952,456 个参数。两者仅用于开销诊断，未验证精度。Adam 数值检查失败会记录在报告及表注中。
+- SFT 沿坐标切分同一次 Adam 更新以控制峰值显存。默认每块上限 2,097,152 个元素，每块均从零矩开始，覆盖互不相交的参数。分块会增加协议轮次。可设置 `G2_ADAM_CHUNK`，比较时记录块大小。分块只适用于单步实验。
+- `fot` 复用原 `full tiny-imagenet` 报告。如果不存在则运行 6 次更新。表中 FoT 是本项目当前的冻结 G2 骨干加精确分类头梯度方法，区别于旧的双扰动零阶提示法。其 Backward 列计入分类头梯度。模型分享不计入。前向按一批未缓存图计，包含一次安全骨干提取和分类头前向、输出梯度分享。
+- 可选的 `bash s-vit/fot_transfer/run_g2_table.sh public-ttp` 仅用于公开诊断，默认关闭。另做一次完整三方骨干前向和 6 次分类头更新。独立的第四个本机进程按步重构整个分类头梯度（权重和偏置），维护明文 FP64 一阶矩和二阶矩，将 Adam 步长向量拆成 Q24 份额返回，三方本地扣除。辅助方无需直接接收特征、标签、logits 和初始权重。但梯度可能暴露类别等信息，且公开初始化种子加上更新历史足以追踪分类头。不可沿用旧版仅公开损失差的泄漏假设。与只生成截断材料的可信预处理进程也不同。无远程传输保护或隐私证明。计时包含 IPC 和重分享等待。计入每向 3×153,800×8 字节的数组载荷，排除进程控制消息和传输头。
+- `status` 只汇总，不启动训练。在 `G2_MPC_OUT`（默认 `~/home/tmp/hattn-b16-g2-mpc-v1`）生成 `table.md`、`table.tex` 和 `first-step.tex`（LaTeX 需要 booktabs）。主表使用 FoT 两组各自第 2 至 6 次更新均值，并加各自实测的一次骨干成本。`first-step.tex` 的四组都取第 1 次更新。两张表均只估计在线开销。已有完成任务跳过，未完成任务禁止覆盖。未测方法显示 --。仅为单机多进程对比，不能作为真实网络实测或安全性等价的依据。

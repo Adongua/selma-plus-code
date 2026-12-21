@@ -143,13 +143,17 @@ def summary(r):
         for name, v in {**r['setup'], **r.get('mean_step', {})}.items():
             lines.append(f"{name} | {v['wall_s']:.5f} | {v['total_bytes']/1e6:.5f} | "
                          f"{v['online_est_s']:.5f} | {v['online_est_bytes']/1e6:.5f}")
+    if r.get('trusted_head') and 'mean_step' in r:
+        v = r['mean_step']['optimizer']
+        lines.append(f"TTP sees full head gradient | included IPC upload {v['ttp_upload_bytes']/1e6:.6f} MB "
+                     f"download {v['ttp_download_bytes']/1e6:.6f} MB")
     if 'mean_step' in r:
         lines.append(f"mean over {len(r['steps'])-r['warmup']} updates, excluding setup and final evaluation")
     return '\n'.join(lines)
 
 
 @torch.no_grad()
-def run(rank, a, device, crypten, ops, meter):
+def run(rank, a, device, crypten, ops, meter, helper=None):
     root = a.output
     full = a.mode in ('fixture', 'full')
     def save():
@@ -180,6 +184,9 @@ def run(rank, a, device, crypten, ops, meter):
                       warmup=a.warmup, seed=SEED, lr=CONFIG.lr, epsilon=CONFIG.epsilon,
                       betas=[CONFIG.beta1, CONFIG.beta2], corrected_moments=True, head_bits=24, feature_bits=17,
                       provider=crypten.cfg.mpc.provider, curve=[], steps=[])
+        report.update(trusted_head=helper is not None)
+        if helper is not None:
+            report.update(corrected_moments=False, ttp='local IPC, reconstructs full head gradients, FP64 Adam')
         save()
     dist.broadcast_object_list(package, src=0)
     spec, shapes = package[0]
@@ -227,7 +234,10 @@ def run(rank, a, device, crypten, ops, meter):
         report['setup'] = stages
         save()
     event('cache_ready', setup=stages)
-    adam = SecretVectorAdam(CONFIG, corrected_moments=True)
+    if helper is not None:
+        from .g2_trusted_head import exchange
+    else:
+        adam = SecretVectorAdam(CONFIG, corrected_moments=True)
     for step in range(a.steps+1):
         dist.barrier()
         local = {}
@@ -245,9 +255,19 @@ def run(rank, a, device, crypten, ops, meter):
             grad = g.t().matmul(x)
             local['head_gradient'] = meter.finish(start)
             start = meter.start()
-            h = adam.update(h, grad)
+            if helper is None:
+                h = adam.update(h, grad)
+            else:
+                h, sent, received = exchange(helper, h, grad)
             local['optimizer'] = meter.finish(start)
             costs = gather(local)
+            if helper is not None:
+                # Equal-length int64 arrays at each party. These are outside
+                # CrypTen's counters. Count each payload once, in each direction.
+                for stage in ('optimizer', 'total'):
+                    costs[stage].update(ttp_upload_bytes=3*sent, ttp_download_bytes=3*received)
+                    for key in ('online_est_bytes', 'total_bytes'):
+                        costs[stage][key] += 3*(sent+received)
         # Publish only the diagnostic scalar for this public benchmark, outside timings.
         loss = torch.tensor(outcome[0] if rank == OWNER else 0., dtype=torch.float64)
         dist.broadcast(loss, src=OWNER)
@@ -270,7 +290,7 @@ def run(rank, a, device, crypten, ops, meter):
         save()
 
 
-def worker(rank, rendezvous, a):
+def worker(rank, rendezvous, a, helper=None):
     from hattention.experimental_crypten_truncation import experimental_truncation
     os.environ.update(RANK=str(rank), WORLD_SIZE='3', RENDEZVOUS=rendezvous, DISTRIBUTED_BACKEND='gloo')
     device = torch.device(f'cuda:{rank}' if a.device == 'cuda' else 'cpu')
@@ -289,7 +309,7 @@ def worker(rank, rendezvous, a):
         meter.install()
         ops.step_benchmark = meter
         with experimental_truncation('carry_save'), crypten.no_grad():
-            run(rank, a, device, crypten, ops, meter)
+            run(rank, a, device, crypten, ops, meter, helper)
     finally:
         if meter:
             meter.close()
@@ -309,6 +329,8 @@ def main():
     p.add_argument('--steps', type=int, default=4)
     p.add_argument('--warmup', type=int, default=1)
     p.add_argument('--status', action='store_true')
+    p.add_argument('--public-ttp-gradient', action='store_true',
+                   help='public diagnostic only: reveal full classifier gradients to a fourth local process')
     a = p.parse_args()
     path = a.output/'report.json'
     if a.status:
@@ -330,7 +352,12 @@ def main():
     a.output.mkdir(parents=True, exist_ok=False, mode=0o700)
     try:
         with tempfile.TemporaryDirectory(dir=a.output) as tmp:
-            mp.spawn(worker, args=(Path(tmp, 'store').as_uri(), a), nprocs=3, join=True)
+            rendezvous = Path(tmp, 'store').as_uri()
+            if a.public_ttp_gradient:
+                from .g2_trusted_head import launch
+                launch(rendezvous, a)
+            else:
+                mp.spawn(worker, args=(rendezvous, a), nprocs=3, join=True)
     except BaseException:
         if path.exists():
             report = json.loads(path.read_text())
