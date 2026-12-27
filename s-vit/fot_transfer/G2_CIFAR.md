@@ -45,6 +45,29 @@ CUDA_VISIBLE_DEVICES=0 bash s-vit/fot_transfer/run_g2_cifar.sh mezo
 
 每个种子保留最近一次验证后的模型，报告和检查点在 `$G2_CIFAR_OUT/mezo-full-v1/` 下。中断后重复原命令即可从最近的检查点继续。更改 `--lr` 或 `--sigma` 时请另设 `G2_CIFAR_OUT`。两步自检命令 `mezo-smoke` 仅用 40 张验证图，结果单独写到 `mezo-smoke-v1/`。
 
+## 一阶 LoRA 对照
+
+在 12 个 Transformer 块的 Q、V 投影上分别增加低秩分支，输出增量为 `(alpha/rank) * B(Ax)`。设输入维度为 D，A 的元素在 `[-1/√D, 1/√D]` 上均匀采样，B 从零开始。冻结原始骨干和 K 投影，反向传播更新 LoRA 和随机初始化的分类头。默认秩和 alpha 均为 4，LoRA 有 147,456 个参数，分类头有 7,690 个参数。两组参数使用 Adam，学习率分别为 1e-4 和 1e-3。损失为平均交叉熵。
+
+输入和数据划分与上面的 MeZO 实验相同。两组使用相同的随机头初始化、种子、每方样本顺序、BS 4 和验证节点。每次更新执行一次训练前向和一次反向。正式实验对 20261107、20261108、20261109 各运行 5 轮，每轮 10,002 步。用第 5 轮的验证 Top-1 均值和样本标准差做比较。
+
+在新终端查看设备负载并选定可用 GPU，下面以 GPU 2 为例。在同一终端运行自检和训练。
+
+```bash
+nvidia-smi
+export CUDA_VISIBLE_DEVICES=2
+bash s-vit/fot_transfer/run_g2_cifar.sh lora-smoke
+```
+
+自检使用首个种子的两个训练批次和 40 张验证图，每次从头运行，报告写入 `lora-smoke-v1/`。在 CUDA 上报告 PyTorch 的峰值已分配和峰值保留显存（MiB），涵盖训练和验证。自检的峰值只反映本次短运行。检查 `smoke_only`、非零 B 范数和验证越界记录后，可运行正式实验。
+
+```bash
+bash s-vit/fot_transfer/run_g2_cifar.sh lora
+bash s-vit/fot_transfer/run_g2_cifar.sh lora-status
+```
+
+如只想先跑首个种子 1,200 步，可在训练命令末尾加 `--pilot`。去掉该选项即可续跑。运行中可在另一个终端查询 `lora-status`。正式结果位于输出根目录的 `lora-v1/`，与 MeZO 目录独立。每个种子保留最近一次验证后的低秩矩阵、分类头及 Adam 状态。中断后用原命令恢复，需保留原始骨干和划分文件。更改 `--rank`、`--alpha`、`--lr`、`--head-lr` 或 `--eval-batch` 时请换用新的 `G2_CIFAR_OUT`。
+
 ## 如何比较
 
 `smoke` 只用各 40 张公开图和验证图，训练 Adam 头 2 轮、零阶头 10 步、全模型 2 步，单独存入 smoke 子目录。正式实验 `all` 依次执行以下三段，也可单独执行。

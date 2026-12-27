@@ -9,6 +9,7 @@ export PYTHONPATH="$repo/s-vit:$repo/CrypTen-main/benchmarks${PYTHONPATH:+:$PYTH
 export OMP_NUM_THREADS="${OMP_NUM_THREADS:-1}"
 module=fot_transfer.g2_cifar
 case "${1:-}" in
+    lora|lora-smoke|lora-status) module=fot_transfer.g2_lora ;;
     mezo|mezo-smoke|mezo-status) module=fot_transfer.g2_mezo ;;
     exact-adam|exact-adam-smoke|exact-adam-status) module=fot_transfer.g2_cifar10_exact ;;
     fot|fot-status|fot-smoke) module=fot_transfer.g2_fot ;;
