@@ -76,3 +76,73 @@ class LoRATests(unittest.TestCase):
             report['config'] = dict(self.cfg, lr=.1)
             with self.assertRaisesRegex(ValueError, 'Incompatible'):
                 lora.train_seed(resumed, report, self.spec, self.base, data, self.seed)
+
+    def test_mezo_two_symmetric_queries_and_joint_sgd(self):
+        cfg = dict(self.cfg, format=lora.MEZO_FORMAT, sigma=.001)
+        trainable = lora.initialize_trainable(self.spec, cfg, self.seed)
+        center = {k: v.detach().clone() for k, v in trainable.items()}
+        frozen = {k: v.clone() for k, v in self.base.items()}
+        images = MiniImages(8)
+        sampler = lora.Directions('mezo', self.seed, 1, 1)
+        z = sampler.sample(center, 1)
+        losses = []
+
+        def observe(spec, ops, x):
+            self.assertFalse(torch.is_grad_enabled())
+            self.assertIs(x, images.x)
+            sign = 1 if not losses else -1
+            for k, v in center.items():
+                torch.testing.assert_close(ops.params[k], v+sign*cfg['sigma']*z[k])
+            logits, cls = classify(spec, ops, x)
+            losses.append(F.cross_entropy(logits, images.y).item())
+            return logits, cls
+
+        with patch.object(lora, 'classify', side_effect=observe):
+            stats = lora.mezo_step(self.spec, self.base, trainable, cfg, sampler, 1, images.x, images.y)
+        self.assertEqual(len(losses), 2)
+        self.assertEqual([stats['plus'], stats['minus']], losses)
+        coefficient = (losses[0]-losses[1])/(2*cfg['sigma'])
+        self.assertNotEqual(coefficient, 0.)
+        for k, v in center.items():
+            lr = cfg['head_lr'] if k.startswith('head.') else cfg['lr']
+            torch.testing.assert_close(trainable[k], v-lr*coefficient*z[k], rtol=1e-5, atol=1e-9)
+            self.assertFalse(torch.equal(trainable[k], v), k)
+        torch.testing.assert_close(self.base, frozen, atol=0, rtol=0)
+
+    def test_mezo_failed_second_query_keeps_center(self):
+        cfg = dict(self.cfg, format=lora.MEZO_FORMAT, sigma=.001)
+        sampler = lora.Directions('mezo', self.seed, 1, 1)
+        params = lora.initialize_trainable(self.spec, cfg, self.seed)
+        center = {k: v.detach().clone() for k, v in params.items()}
+        images = MiniImages(5)
+        with patch.object(lora, 'classify', side_effect=[(torch.zeros(5, 3), None),
+                                                        (torch.full((5, 3), float('nan')), None)]):
+            with self.assertRaisesRegex(ArithmeticError, 'coefficient'):
+                lora.mezo_step(self.spec, self.base, params, cfg, sampler, 1, images.x, images.y)
+        torch.testing.assert_close(params, center, atol=0, rtol=0)
+
+    @patch('fot_transfer.g2_lora.emit')
+    @patch('fot_transfer.g2_lora.adam', side_effect=AssertionError('unexpected Adam'))
+    def test_mezo_resume_across_epoch(self, *_):
+        cfg = dict(self.cfg, format=lora.MEZO_FORMAT, sigma=.001)
+        data = {f'party-{i}': MiniImages(i) for i in range(3)}
+        data['val'] = MiniImages(3)
+        with TemporaryDirectory() as tmp:
+            results = []
+            for targets in ((2, 7), (7,)):
+                root = Path(tmp)/str(targets[0])
+                root.mkdir()
+                report = dict(config=cfg, runs={})
+                for target in targets:
+                    report['target'] = target
+                    lora.train_seed(root, report, self.spec, self.base, data, self.seed)
+                state = torch.load(root/f'{self.seed}.pt', weights_only=True)
+                self.assertNotIn('adam', state)
+                self.assertEqual(state['rows'][-1]['queries'], 14)
+                self.assertEqual(state['rows'][-1]['train_samples'], 19)
+                results.append(state)
+            self.assertEqual(results[0]['rows'][-1], results[1]['rows'][-1])
+            torch.testing.assert_close(results[0]['trainable'], results[1]['trainable'], rtol=0, atol=0)
+            report['config'] = dict(cfg, sigma=.002)
+            with self.assertRaisesRegex(ValueError, 'Incompatible'):
+                lora.train_seed(root, report, self.spec, self.base, data, self.seed)
