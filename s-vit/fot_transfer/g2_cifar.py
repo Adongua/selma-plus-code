@@ -66,10 +66,10 @@ def load_source(path, smoke, *, classes=10):
     return spec, params, meta
 
 
-class ScaledLOZO(Directions):
+class ScaledDirections(Directions):
     """Sample in coordinates before residual calibration and G2 rescaling."""
-    def __init__(self, seed, residual_scale):
-        super().__init__('lozo', seed, 4, 100)
+    def __init__(self, method, seed, residual_scale):
+        super().__init__(method, seed, 4 if method == 'lozo' else 1, 100 if method == 'lozo' else 1)
         self.residual_scale = residual_scale
 
     def sample(self, params, step):
@@ -82,6 +82,11 @@ class ScaledLOZO(Directions):
                 directions[f'b{i}.{suffix}'].mul_(scale)
             directions[f'b{i}.fc2.weight'].div_(scale)
         return directions
+
+
+class ScaledLOZO(ScaledDirections):
+    def __init__(self, seed, residual_scale):
+        super().__init__('lozo', seed, residual_scale)
 
 
 @torch.no_grad()
