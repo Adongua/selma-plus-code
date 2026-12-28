@@ -45,6 +45,33 @@ CUDA_VISIBLE_DEVICES=0 bash s-vit/fot_transfer/run_g2_cifar.sh mezo
 
 每个种子保留最近一次验证后的模型，报告和检查点在 `$G2_CIFAR_OUT/mezo-full-v1/` 下。中断后重复原命令即可从最近的检查点继续。更改 `--lr` 或 `--sigma` 时请另设 `G2_CIFAR_OUT`。两步自检命令 `mezo-smoke` 仅用 40 张验证图，结果单独写到 `mezo-smoke-v1/`。
 
+## 全参数 MeZO 分组学习率诊断
+
+以 ViT-B/16 G2 和 CIFAR-10 检查第二轮准确率是否再次下降。固定种子 20261107、BS 4、扰动尺度 1e-4，共 20,004 步。各组使用相同的初始权重、数据顺序和逐步随机方向。每步仍用同一批图做两次全模型扰动前向，计算一个差分系数。只在更新时对骨干和分类头分别乘以学习率，分类头包含权重和偏置。
+
+| 组 | 骨干学习率 | 分类头学习率 | 对照目的 |
+| --- | ---: | ---: | --- |
+| A | 3e-5 | 3e-5 | 只读旧实验同一种子的前两轮 |
+| B | 1e-5 | 1e-5 | 同时调低两个学习率 |
+| C | 1e-6 | 3e-5 | 相对 A 只降低骨干学习率 |
+| D | 1e-7 | 3e-5 | 相对 C 再降低骨干学习率 |
+| E | 1e-6 | 1e-4 | 相对 C 只提高分类头学习率 |
+
+在项目根目录执行。自检默认仅使用 40 张验证图，以下命令只自检 C 组。正式命令默认按 B、C、D、E 顺序运行。各组从头开始，分别保存检查点，中断后重复同一条命令会跳过已完成组并从最近的验证点继续。
+
+```bash
+CUDA_VISIBLE_DEVICES=0 bash s-vit/fot_transfer/run_g2_cifar.sh mezo-group-smoke --arms C
+CUDA_VISIBLE_DEVICES=0 bash s-vit/fot_transfer/run_g2_cifar.sh mezo-group
+bash s-vit/fot_transfer/run_g2_cifar.sh mezo-group-status
+bash s-vit/fot_transfer/run_g2_cifar.sh mezo-group-status --arms C --details
+```
+
+分卡运行时可在两个终端分别给正式命令加 `--arms B C` 和 `--arms D E`，各用独立的可用 GPU。同一组同时只能启动一个进程。正式输出为 `$G2_CIFAR_OUT/mezo-group-v1/<组名>/`，自检输出为 `mezo-group-smoke-v1/`。状态命令默认读取 `~/home/tmp/g2-mezo-cifar10-lr3e-5-v1/mezo-full-v1/report.json` 作为 A，可用 `G2_MEZO_REFERENCE` 指定报告路径。未找到或配置不一致时跳过 A，不会重跑或改写旧实验。
+
+每组共处理 80,000 个训练样本，训练前向 40,008 次。每 1,000 步在 5,000 张验证图上评估，另保留初始、400、1,200、4,800 步和每轮末的评估。验证不计入训练查询。比较各组第 10,002 和 20,004 步的 Top-1、CE、越界和参数位移。单种子诊断用于选择待复核的配置，不作为五轮三种子正式结果。
+
+`report.json` 中的相对位移为各组参数相对自身初始值的净位移 L2 除以初始 L2。差分系数的均值、绝对值均值、最大绝对值与均方根按相邻验证点之间的更新统计，`count` 给出区间步数。第 10,002 和 20,004 步对应区间仅有 2 和 4 步，解读时应结合相邻长区间。`--details` 显示全部验证节点和各层 RSA 分母、GeLU 输入的最小值与最大值。首次记录越界只代表首次观测到异常的验证点。旧 A 组没有新增的逐层范围与系数统计。
+
 ## 一阶 LoRA 对照
 
 在 12 个 Transformer 块的 Q、V 投影上分别增加低秩分支，输出增量为 `(alpha/rank) * B(Ax)`。设输入维度为 D，A 的元素在 `[-1/√D, 1/√D]` 上均匀采样，B 从零开始。冻结原始骨干和 K 投影，反向传播更新 LoRA 和随机初始化的分类头。默认秩和 alpha 均为 4，LoRA 有 147,456 个参数，分类头有 7,690 个参数。两组参数使用 Adam，学习率分别为 1e-4 和 1e-3。损失为平均交叉熵。

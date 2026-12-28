@@ -78,11 +78,15 @@ class Directions:
 
 
 @torch.no_grad()
-def update(spec, ops, x, y, zero_prompt, sampler, step, sigma, lr, *, phase=None, momentum=None):
+def update(spec, ops, x, y, zero_prompt, sampler, step, sigma, lr, *, phase=None, momentum=None,
+           head_lr=None):
     """On failure leave the unperturbed model intact. No RNG replay within a step."""
     if not (0 < sigma < math.inf and 0 < lr < math.inf):
         raise ValueError("sigma and lr must be finite and positive")
     original = center = ops.params
+    if head_lr is not None and (not 0 < head_lr < math.inf or sampler.method != "mezo"
+                                or phase is not None or momentum is not None):
+        raise ValueError("a separate positive head lr requires full-model MeZO")
     if momentum is not None and (phase is not None or sampler.method != "lozo"):
         raise ValueError("low-rank momentum requires full-model LOZO")
     if phase is None:
@@ -111,8 +115,12 @@ def update(spec, ops, x, y, zero_prompt, sampler, step, sigma, lr, *, phase=None
         def logits():
             return classify(spec, ops, forward_blocks(spec, ops, hidden, start, depth))
 
-    def shifted(scale):
-        return {k: torch.add(p, z[k], alpha=scale) if k in z else p for k, p in center.items()}
+    def shifted(scale, head_scale=None):
+        result = center.copy()
+        for key, direction in z.items():
+            alpha = head_scale if head_scale is not None and key.startswith("head.") else scale
+            result[key] = torch.add(center[key], direction, alpha=alpha)
+        return result
 
     try:
         ops.params = shifted(sigma)
@@ -131,7 +139,8 @@ def update(spec, ops, x, y, zero_prompt, sampler, step, sigma, lr, *, phase=None
     if momentum is not None:
         ops.params = momentum.apply(original, sampler, step, lr, coefficient, factors, z)
     else:
-        new_params = shifted(-lr * coefficient)
+        # Both probes always use the same sigma. Separate rates only affect the update.
+        new_params = shifted(-lr * coefficient, None if head_lr is None else -head_lr * coefficient)
         if not torch.isfinite(torch.stack([new_params[k].abs().amax() for k in z])).all():
             raise ArithmeticError("nonfinite updated model")
         ops.params = new_params

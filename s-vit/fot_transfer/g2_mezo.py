@@ -22,6 +22,32 @@ from .grid_fot import training_stream
 PILOT = 1200
 
 
+def evaluation_due(step, target, cfg):
+    return (step in (400, PILOT, 4800, target) or step % cfg['steps_per_epoch'] == 0
+            or ('eval_interval' in cfg and step % cfg['eval_interval'] == 0))
+
+
+def parameter_norms(initial):
+    groups = {'head': [], 'backbone': []}
+    for key, p in initial.items():
+        group = 'head' if key.startswith('head.') else 'backbone'
+        groups[group].append(torch.linalg.vector_norm(p))
+    return {k: torch.linalg.vector_norm(torch.stack(v)).item() for k, v in groups.items()}
+
+
+def diagnostics(row, initial_norms, coefficients, ranges):
+    # Windows span the updates since the previous stored validation, including short tails.
+    row['relative_l2'] = {group: value / initial_norms[group]
+                          for group, value in row['delta_l2'].items()}
+    row['sites'] = {k: v for k, v in ranges['sites'].items()
+                    if k.endswith(('.rsa.denominator', '.gelu_input'))}
+    if coefficients:
+        row['coefficient'] = dict(count=len(coefficients), mean=statistics.mean(coefficients),
+                                  mean_abs=statistics.mean(map(abs, coefficients)),
+                                  max_abs=max(map(abs, coefficients)),
+                                  rms=math.sqrt(statistics.mean(c*c for c in coefficients)))
+
+
 def summary(report):
     cfg = report['config']
     print(f"CIFAR-10 full MeZO | {report['status']} | BS={cfg['batch_size']} "
@@ -73,11 +99,15 @@ def train_seed(root, report, spec, base, data, seed):
     completed = rows[-1]['step'] if rows else 0
     samples = rows[-1]['train_samples'] if rows else 0
     stream = training_stream(data, SimpleNamespace(batch_size=cfg['batch_size']), seed, completed)
+    initial_norms = parameter_norms(initial) if 'eval_interval' in cfg else None
+    coefficients = []
     for step in range(completed+1 if rows else 0, target+1):
         if step:
             _, owner, x, y = next(stream)
             plus, minus, c = update(spec, ops, x.to(device), y.to(device), zero,
-                                    sampler, step, cfg['sigma'], cfg['lr'])
+                                    sampler, step, cfg['sigma'], cfg['lr'], head_lr=cfg.get('head_lr'))
+            if initial_norms is not None:
+                coefficients.append(c)
             samples += len(y)
             if step == 1 or step % 100 == 0:
                 progress = dict(seed=seed, step=step, owner=owner, queries=2*step,
@@ -85,7 +115,7 @@ def train_seed(root, report, spec, base, data, seed):
                 emit('training_progress', **progress)
                 report['progress'] = progress
                 write_json(root/'report.json', report)
-            if step not in (400, PILOT, 4800, target) and step % cfg['steps_per_epoch']:
+            if not evaluation_due(step, target, cfg):
                 continue
         val, ranges = extract(spec, ops.params, data['val'], cfg['eval_batch'], 'val')
         score = metrics(ops.params, val)
@@ -94,6 +124,9 @@ def train_seed(root, report, spec, base, data, seed):
         gain = 100*(score['top1']-rows[0]['top1']) if rows else 0.
         row = dict(step=step, train_samples=samples, queries=2*step, **score, gain_pp=gain,
                    delta_l2=delta_norms(ops.params, initial), failures=ranges['failures'])
+        if initial_norms is not None:
+            diagnostics(row, initial_norms, coefficients, ranges)
+            coefficients.clear()
         rows.append(row)
         save(checkpoint, dict(config=cfg, seed=seed, rows=rows, params=ops.params))
         report.pop('progress', None)
@@ -101,27 +134,20 @@ def train_seed(root, report, spec, base, data, seed):
         emit('step_evaluation', seed=seed, **row)
 
 
-def run(a):
-    smoke = a.stage == 'mezo-smoke'
-    root = a.output/('mezo-smoke-v1' if smoke else 'mezo-full-v1')
-    path = root/'report.json'
-    if a.stage == 'mezo-status':
-        if path.exists():
-            summary(json.loads(path.read_text()))
-        else:
-            print(f'未找到正式报告 {path}')
-        return
+def inputs(a, smoke):
     torch.set_float32_matmul_precision('highest')
     spec, params, data, meta = prepare(a, smoke)
     sizes = [len(data[f'party-{i}']) for i in range(3)]
     if not smoke and sizes + [len(data['val'])] != [13334, 13333, 13333, 5000]:
         raise ValueError('Unexpected train/validation split')
     base = {k: v.to(device=a.device, dtype=torch.float32) for k, v in params.items()}
-    cfg = dict(format='g2_mezo_v1', meta=meta, device=a.device, batch_size=4,
-               lr=a.lr, sigma=a.sigma, head_std=.001, eval_batch=a.eval_batch,
+    cfg = dict(meta=meta, device=a.device, batch_size=4, head_std=.001, eval_batch=a.eval_batch,
                steps_per_epoch=sum(math.ceil(n/4) for n in sizes))
-    target = 2 if smoke else PILOT if a.pilot else 5*cfg['steps_per_epoch']
-    seeds = SEEDS[:1] if smoke or a.pilot else SEEDS
+    return spec, base, data, cfg
+
+
+def run_experiment(root, spec, base, data, cfg, target, seeds, final_status):
+    path = root/'report.json'
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
     with (root/'run.lock').open('a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -130,8 +156,7 @@ def run(a):
             raise ValueError('Incompatible MeZO run. Use a separate G2_CIFAR_OUT.')
         if report.get('target', 0) > target or (
                 report.get('target') == target and report.get('status') in ('completed', 'pilot_only')):
-            summary(report)
-            return
+            return report
         report.update(status='running', target=target, seeds=list(seeds))
         report.pop('error', None)
         report.pop('progress', None)
@@ -144,9 +169,27 @@ def run(a):
                           error=repr(exc))
             write_json(path, report)
             raise
-        report['status'] = 'smoke_only' if smoke else 'pilot_only' if a.pilot else 'completed'
+        report['status'] = final_status
         write_json(path, report)
-        summary(report)
+        return report
+
+
+def run(a):
+    smoke = a.stage == 'mezo-smoke'
+    root = a.output/('mezo-smoke-v1' if smoke else 'mezo-full-v1')
+    path = root/'report.json'
+    if a.stage == 'mezo-status':
+        if path.exists():
+            summary(json.loads(path.read_text()))
+        else:
+            print(f'未找到正式报告 {path}')
+        return
+    spec, base, data, cfg = inputs(a, smoke)
+    cfg.update(format='g2_mezo_v1', lr=a.lr, sigma=a.sigma)
+    target = 2 if smoke else PILOT if a.pilot else 5*cfg['steps_per_epoch']
+    seeds = SEEDS[:1] if smoke or a.pilot else SEEDS
+    status = 'smoke_only' if smoke else 'pilot_only' if a.pilot else 'completed'
+    summary(run_experiment(root, spec, base, data, cfg, target, seeds, status))
 
 
 if __name__ == '__main__':

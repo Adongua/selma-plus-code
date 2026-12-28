@@ -11,6 +11,9 @@ module=fot_transfer.g2_cifar
 case "${1:-}" in
     lora|lora-smoke|lora-status|mezo-lora|mezo-lora-smoke|mezo-lora-status) module=fot_transfer.g2_lora ;;
     mezo|mezo-smoke|mezo-status) module=fot_transfer.g2_mezo ;;
+    mezo-group|mezo-group-smoke|mezo-group-status)
+        module=fot_transfer.g2_mezo_group
+        set -- --reference "${G2_MEZO_REFERENCE:-$base/tmp/g2-mezo-cifar10-lr3e-5-v1/mezo-full-v1/report.json}" "$@" ;;
     exact-adam|exact-adam-smoke|exact-adam-status) module=fot_transfer.g2_cifar10_exact ;;
     fot|fot-status|fot-smoke) module=fot_transfer.g2_fot ;;
     fozo|fozo-status|fozo-smoke) module=fot_transfer.g2_fozo ;;
