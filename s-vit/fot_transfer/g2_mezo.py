@@ -1,4 +1,4 @@
-"""Plaintext full-model MeZO-style SGD on G2 CIFAR-10 with a fresh random head."""
+"""Plaintext full-model MeZO-style SGD on G2 CIFAR with a fresh random head."""
 import argparse
 import fcntl
 import json
@@ -15,15 +15,13 @@ from hattention.vit21k import StudentOps
 from .calibrate import emit
 from .full_zo import update
 from .full_zo_study import delta_norms
-from .g2_cifar import ScaledDirections, extract, metrics, prepare
+from .g2_cifar import ScaledDirections, extract, metrics, prepare, transfer_steps
 from .g2_fozo import SEEDS, initialize
 from .grid_fot import training_stream
 
-PILOT = 1200
-
 
 def evaluation_due(step, target, cfg):
-    return (step in (400, PILOT, 4800, target) or step % cfg['steps_per_epoch'] == 0
+    return (step in (400, 1200, 4800, target) or step % cfg['steps_per_epoch'] == 0
             or ('eval_interval' in cfg and step % cfg['eval_interval'] == 0))
 
 
@@ -50,7 +48,8 @@ def diagnostics(row, initial_norms, coefficients, ranges):
 
 def summary(report):
     cfg = report['config']
-    print(f"CIFAR-10 full MeZO | {report['status']} | BS={cfg['batch_size']} "
+    name = 'CIFAR-100' if cfg.get('dataset') == 'cifar100' else 'CIFAR-10'
+    print(f"{name} full MeZO | {report['status']} | BS={cfg['batch_size']} "
           f"| lr={cfg['lr']:g} | sigma={cfg['sigma']:g} | 目标 {report['target']} 步")
     for key in ('progress', 'error'):
         if key in report:
@@ -82,7 +81,7 @@ def train_seed(root, report, spec, base, data, seed):
     initial = {**base, **{'head.'+k: v for k, v in head.items()}}
     checkpoint = root/f'{seed}.pt'
     rows = report['runs'].setdefault(str(seed), [])
-    if checkpoint.exists():
+    if checkpoint.exists() and not cfg['meta'].get('smoke', False):
         state = torch.load(checkpoint, map_location='cpu', weights_only=True)
         if state['config'] != cfg or state['seed'] != seed or state['rows'][:len(rows)] != rows:
             raise ValueError('Incompatible MeZO checkpoint')
@@ -136,13 +135,16 @@ def train_seed(root, report, spec, base, data, seed):
 
 def inputs(a, smoke):
     torch.set_float32_matmul_precision('highest')
-    spec, params, data, meta = prepare(a, smoke)
+    dataset = getattr(a, 'dataset', 'cifar10')  # group-rate diagnostics are CIFAR-10 only
+    spec, params, data, meta = prepare(a, smoke, dataset=dataset)
     sizes = [len(data[f'party-{i}']) for i in range(3)]
     if not smoke and sizes + [len(data['val'])] != [13334, 13333, 13333, 5000]:
         raise ValueError('Unexpected train/validation split')
     base = {k: v.to(device=a.device, dtype=torch.float32) for k, v in params.items()}
     cfg = dict(meta=meta, device=a.device, batch_size=4, head_std=.001, eval_batch=a.eval_batch,
                steps_per_epoch=sum(math.ceil(n/4) for n in sizes))
+    if dataset == 'cifar100':
+        cfg['dataset'] = dataset
     return spec, base, data, cfg
 
 
@@ -151,9 +153,11 @@ def run_experiment(root, spec, base, data, cfg, target, seeds, final_status):
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
     with (root/'run.lock').open('a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        report = json.loads(path.read_text()) if path.exists() else dict(config=cfg, runs={})
+        report = dict(config=cfg, runs={})
+        if final_status != 'smoke_only' and path.exists():
+            report = json.loads(path.read_text())
         if report['config'] != cfg:
-            raise ValueError('Incompatible MeZO run. Use a separate G2_CIFAR_OUT.')
+            raise ValueError(f'Incompatible MeZO run at {path}. Use a separate output directory.')
         if report.get('target', 0) > target or (
                 report.get('target') == target and report.get('status') in ('completed', 'pilot_only')):
             return report
@@ -180,13 +184,16 @@ def run(a):
     path = root/'report.json'
     if a.stage == 'mezo-status':
         if path.exists():
-            summary(json.loads(path.read_text()))
+            report = json.loads(path.read_text())
+            if report['config'].get('dataset', 'cifar10') != a.dataset:
+                raise ValueError(f'Dataset mismatch in {path}')
+            summary(report)
         else:
             print(f'未找到正式报告 {path}')
         return
     spec, base, data, cfg = inputs(a, smoke)
     cfg.update(format='g2_mezo_v1', lr=a.lr, sigma=a.sigma)
-    target = 2 if smoke else PILOT if a.pilot else 5*cfg['steps_per_epoch']
+    target = transfer_steps(cfg['steps_per_epoch'], dataset=a.dataset, smoke=smoke, pilot=a.pilot)
     seeds = SEEDS[:1] if smoke or a.pilot else SEEDS
     status = 'smoke_only' if smoke else 'pilot_only' if a.pilot else 'completed'
     summary(run_experiment(root, spec, base, data, cfg, target, seeds, status))
@@ -199,7 +206,8 @@ if __name__ == '__main__':
         parser.add_argument('--'+key, type=Path, required=True)
     parser.add_argument('--device', choices=['cpu', 'cuda'], default='cuda')
     parser.add_argument('--eval-batch', type=int, default=16)
-    parser.add_argument('--pilot', action='store_true')
+    parser.add_argument('--dataset', choices=['cifar10', 'cifar100'], default='cifar10')
+    parser.add_argument('--pilot', action='store_true', help='one seed, 1200 steps on CIFAR-10 or one epoch on CIFAR-100')
     parser.add_argument('--sigma', type=float, default=1e-4)
     parser.add_argument('--lr', type=float, default=1e-7)
     args = parser.parse_args()

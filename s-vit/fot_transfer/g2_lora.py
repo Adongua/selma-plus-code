@@ -1,4 +1,4 @@
-"""CIFAR-10 SFT, Q/V LoRA and shallow prompts on the original or G2 ViT-B/16."""
+"""CIFAR SFT, Q/V LoRA and shallow prompts on the original or G2 ViT-B/16."""
 import argparse
 import fcntl
 import json
@@ -16,12 +16,11 @@ from hattention.imagenet_data import write_json
 from hattention.vit21k import StudentOps, classify
 from .calibrate import emit
 from .full_zo import Directions
-from .g2_cifar import metrics, prepare
+from .g2_cifar import metrics, prepare, transfer_steps
 from .g2_fozo import SEEDS, encode, initialize
 from .grid_fot import training_stream
 from .vit21k_original import OriginalOps
 
-PILOT = 1200
 MEZO_FORMAT = 'g2_mezo_lora_v1'
 MEZO_PT_FORMAT = 'g2_mezo_pt_v1'
 SFT_FORMAT = 'g2_sft_adamw_v1'
@@ -242,7 +241,7 @@ def train_seed(root, report, spec, base, data, seed):
                     stats = dict(batch_ce=loss.item())
                 log_progress(root, report, seed=seed, epoch=epoch, step=step,
                              train_samples=samples, owner=owner, **stats)
-            if step not in (400, PILOT, 4800, target) and step % cfg['steps_per_epoch']:
+            if step not in (400, 1200, 4800, target) and step % cfg['steps_per_epoch']:
                 continue
         score = evaluate(spec, base, trainable, data['val'], cfg)
         if step and score.get('b_norm') == 0:
@@ -285,7 +284,8 @@ def summary(report):
     opt = 'MeZO' if mezo else 'AdamW' if 'weight_decay' in cfg else 'Adam'
     settings = ''.join(f" | {key}={cfg[key]:g}" for key in
                        ('rank', 'alpha', 'tokens', 'sigma', 'weight_decay') if key in cfg)
-    print(f"CIFAR-10 {method} | {opt} | {report['status']} | BS={cfg['batch_size']}{settings}"
+    name = 'CIFAR-100' if cfg.get('dataset') == 'cifar100' else 'CIFAR-10'
+    print(f"{name} {method} | {opt} | {report['status']} | BS={cfg['batch_size']}{settings}"
           f" | lr={cfg['lr']:g} | head_lr={cfg['head_lr']:g} "
           f"| 目标 {report['target']} 步 | 可训练参数 {report.get('trainable_parameters', '初始化中')}")
     if 'peak_allocated_mib' in report:
@@ -324,12 +324,15 @@ def run(a):
     path = root/'report.json'
     if a.stage.endswith('-status'):
         if path.exists():
-            summary(json.loads(path.read_text()))
+            report = json.loads(path.read_text())
+            if report['config'].get('dataset', 'cifar10') != a.dataset:
+                raise ValueError(f'Dataset mismatch in {path}')
+            summary(report)
         else:
             print(f'未找到正式报告 {path}')
         return
     torch.set_float32_matmul_precision('highest')
-    spec, params, data, meta = prepare(a, smoke, original_checkpoint=a.original_checkpoint)
+    spec, params, data, meta = prepare(a, smoke, dataset=a.dataset, original_checkpoint=a.original_checkpoint)
     sizes = [len(data[f'party-{i}']) for i in range(3)]
     if not smoke and sizes + [len(data['val'])] != [13334, 13333, 13333, 5000]:
         raise ValueError('Unexpected train/validation split')
@@ -345,7 +348,9 @@ def run(a):
         cfg.update(sigma=a.sigma)
     elif method != 'lora':
         cfg.update(weight_decay=a.weight_decay)
-    target = 2 if smoke else PILOT if a.pilot else 5*cfg['steps_per_epoch']
+    if a.dataset == 'cifar100':
+        cfg['dataset'] = a.dataset
+    target = transfer_steps(cfg['steps_per_epoch'], dataset=a.dataset, smoke=smoke, pilot=a.pilot)
     seeds = SEEDS[:1] if smoke or a.pilot else SEEDS
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
     with (root/'run.lock').open('a') as lock:
@@ -355,7 +360,7 @@ def run(a):
         if not smoke and path.exists():
             report = json.loads(path.read_text())
             if report['config'] != cfg:
-                raise ValueError('Incompatible transfer run. Use a separate G2_CIFAR_OUT.')
+                raise ValueError(f'Incompatible transfer run at {path}. Use a separate output directory.')
             if report['target'] > target or (report['target'] == target and
                                              report['status'] in ('completed', 'pilot_only')):
                 summary(report)
@@ -390,7 +395,8 @@ def parse_args(argv=None):
         parser.add_argument('--'+key, type=Path, required=True)
     parser.add_argument('--device', choices=['cpu', 'cuda'], default='cuda')
     parser.add_argument('--eval-batch', type=int, default=16)
-    parser.add_argument('--pilot', action='store_true')
+    parser.add_argument('--dataset', choices=['cifar10', 'cifar100'], default='cifar10')
+    parser.add_argument('--pilot', action='store_true', help='one seed, 1200 steps on CIFAR-10 or one epoch on CIFAR-100')
     parser.add_argument('--rank', type=int)
     parser.add_argument('--alpha', type=float)
     parser.add_argument('--lr', type=float)

@@ -1,8 +1,38 @@
-# 异构注意力 ViT-B/16 的 CIFAR-10 明文迁移
+# ViT-B/16 的 CIFAR-10 和 CIFAR-100 明文迁移
 
-这组实验测量 ImageNet 特征蒸馏后的迁移能力，以及在公开分类头上继续做两次前向的 LOZO 能带来多少增益。全程不启动通信进程，不需要 ImageNet 图片、教师模型或三方环境。
+实验使用原始 ViT-B/16 和 ImageNet 特征蒸馏后的 G2 骨干。全程不启动通信进程，不需要 ImageNet 图片或三方环境。
 
-## 原始 ViT-B/16 三组基线与 G2 ZO-SFT
+## CIFAR-100 六组微调
+
+复用 LP 的 CIFAR-100 细标签划分，重新随机初始化 100 类分类头。每轮使用三方合计 40,000 张训练图，BS=4，各方保留尾批，共 10,002 步。验证集 5,000 张，另外 5,000 张公开图不参与训练，官方测试集保持关闭。已有的 LP 结果单独保留。
+
+| 方法 | 骨干 | 优化器 | 骨干或适配参数学习率 | 分类头学习率 | σ |
+| --- | --- | --- | ---: | ---: | ---: |
+| SFT | 原始 | AdamW | 1e-5 | 1e-3 | — |
+| PT | 原始 | AdamW | 1e-3 | 1e-3 | — |
+| LoRA | 原始 | AdamW | 1e-4 | 1e-3 | — |
+| ZO-SFT | G2 | MeZO | 1e-5 | 1e-5 | 1e-4 |
+| ZO-PT | G2 | MeZO | 1e-4 | 1e-4 | 1e-3 |
+| ZO-LoRA | G2 | MeZO | 1e-4 | 1e-4 | 1e-3 |
+
+沿用 CIFAR-10 的超参数。PT 使用 3 个浅层提示，LoRA 作用于各层 Q、V，r=α=4。两种方法均联合更新分类头。原始骨干读取 `~/home/models/ViT-B_16.npz`，AdamW 权重衰减为 0.01。G2 读取特征蒸馏目录 `$HATTN_IN_OUT/train-feature`，每步使用一次双边差分。跨骨干比较同时包含模型结构和优化方法的影响。
+
+在服务器仓库根目录激活 `selma-plus` 后，按可用 GPU 调整编号。每张卡一次执行一组，完成后接下一组。默认只使用 GPU 0。
+
+```bash
+# 三个基线各跑三个种子五轮，三个零阶方案各跑首个种子一轮
+CUDA_VISIBLE_DEVICES=0,1,2,3 bash s-vit/fot_transfer/run_cifar100_six.sh pilot
+# 另一终端查看六组正式报告
+bash s-vit/fot_transfer/run_cifar100_six.sh status
+# 检查零阶验证结果后，只续跑三个零阶方案至完整预算
+CUDA_VISIBLE_DEVICES=0,1,2 bash s-vit/fot_transfer/run_cifar100_six.sh zo-full
+```
+
+也可直接选择 `run` 一次跑满六组。正式预算为每组 20261107、20261108、20261109 三个种子，每种子 5 轮，取第 50,010 步的验证 Top-1 和 CE。零阶预实验显示 `pilot_only`，续跑复用第 10,002 步检查点。中断后重跑同一命令可恢复至最近保存的验证点，已完成的组跳过训练。单独使用 `smoke` 可为每组测试两步，不写正式报告。
+
+默认输出目录为 `~/home/tmp/vitb16-cifar100-six-v1/`，基线保存在其 `original-vit-b16/` 子目录，日志位于 `logs/<方法>-<模式>.log`。启动终端每分钟显示各运行任务的最新一行。若更换配置，请用 `CIFAR100_SIX_OUT` 指定新目录。G2 的验证越界记录用于检查数值范围，历史 LP 实验曾出现 `b11.gelu_input` 越界，应与明文准确率分开报告。
+
+## CIFAR-10 原始 ViT-B/16 三组基线与 G2 ZO-SFT
 
 在服务器仓库根目录激活 `selma-plus` 环境后执行。以下示例使用三张卡，避开 GPU 1。若四张卡均可用，改用 `CUDA_VISIBLE_DEVICES=0,1,2,3` 可同时启动四组。未设置时仅使用 GPU 0，逐组执行。
 

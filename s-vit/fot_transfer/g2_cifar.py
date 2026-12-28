@@ -224,6 +224,14 @@ def status(root):
         print('selected', info['selected_step'], info['selected'])
 
 
+def transfer_steps(steps_per_epoch, *, dataset, smoke, pilot):
+    if smoke:
+        return 2
+    if pilot:
+        return steps_per_epoch if dataset == 'cifar100' else 1200
+    return 5 * steps_per_epoch
+
+
 def prepare(a, smoke, *, dataset='cifar10', original_checkpoint=None):
     """Share transforms and splits across the G2 student and original ViT baselines."""
     torch.set_num_threads(1)

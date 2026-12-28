@@ -15,6 +15,13 @@ from .full_zo import Directions, update
 
 
 class TransferTests(unittest.TestCase):
+    def test_cifar_pilot_and_full_budgets(self):
+        for dataset, pilot_steps in [('cifar10', 1200), ('cifar100', 10002)]:
+            for smoke, pilot, steps in [(True, False, 2), (False, True, pilot_steps),
+                                        (False, False, 50010)]:
+                self.assertEqual(transfer.transfer_steps(10002, dataset=dataset,
+                                                         smoke=smoke, pilot=pilot), steps)
+
     def test_transfer_preserves_routes_and_discards_imagenet_head(self):
         paths = [['rsa', 'lsa', 'mixer'] * 4 for _ in range(12)]
         src = dict(dataset='ImageNet-1K', settings=dict(smoke=True),
