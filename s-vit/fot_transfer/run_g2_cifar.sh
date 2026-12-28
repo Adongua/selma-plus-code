@@ -10,6 +10,8 @@ export OMP_NUM_THREADS="${OMP_NUM_THREADS:-1}"
 module=fot_transfer.g2_cifar
 case "${1:-}" in
     lora|lora-smoke|lora-status|mezo-lora|mezo-lora-smoke|mezo-lora-status) module=fot_transfer.g2_lora ;;
+    sft|sft-smoke|sft-status|pt|pt-smoke|pt-status|lora-adamw|lora-adamw-smoke|lora-adamw-status|mezo-pt|mezo-pt-smoke|mezo-pt-status)
+        module=fot_transfer.g2_lora ;;
     mezo|mezo-smoke|mezo-status) module=fot_transfer.g2_mezo ;;
     mezo-group|mezo-group-smoke|mezo-group-status)
         module=fot_transfer.g2_mezo_group

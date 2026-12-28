@@ -23,6 +23,84 @@ class LoRATests(unittest.TestCase):
                         lr=1e-4, head_lr=1e-3, batch_size=4, eval_batch=4, steps_per_epoch=6)
         self.seed = lora.SEEDS[0]
 
+    def test_adamw_scopes_and_same_initial_head(self):
+        original = {k: v.clone() for k, v in self.base.items()}
+        reference = lora.initialize_trainable(self.spec, self.cfg, self.seed)
+        images = MiniImages(4)
+        for method in ('sft', 'pt', 'lora-adamw'):
+            cfg = dict(self.cfg, format=lora.FORMATS[method], weight_decay=.01,
+                       meta=dict(residual_scale=.02))
+            if method == 'pt':
+                cfg.update(tokens=3, prompt_std=.05)
+            params = lora.initialize_trainable(self.spec, cfg, self.seed, self.base)
+            expected = {'sft': set(original), 'pt': {'head.weight', 'head.bias', 'prompt'},
+                        'lora-adamw': set(reference)}
+            self.assertEqual(set(params), expected[method])
+            for k in ('head.weight', 'head.bias'):
+                self.assertTrue(torch.equal(params[k], reference[k]))
+            ops = lora.make_ops(self.base, params, cfg)
+            optimizer = lora.adam(params, cfg)
+            self.assertIsInstance(optimizer, torch.optim.AdamW)
+            self.assertEqual([p['weight_decay'] for p in optimizer.param_groups], [.01, .01])
+            logits, _ = lora.predict(self.spec, ops, images.x, cfg)
+            F.cross_entropy(logits, images.y).backward()
+            self.assertTrue(all(p.grad is not None and torch.isfinite(p.grad).all() for p in params.values()))
+            optimizer.step()
+            self.assertFalse(ops.penalties)
+            torch.testing.assert_close(self.base, original, rtol=0, atol=0)
+
+    def test_prompt_pair_mezo_uses_two_full_probes(self):
+        cfg = dict(self.cfg, format=lora.PT_FORMAT, meta=dict(residual_scale=.02),
+                   tokens=3, prompt_std=.05, sigma=.001)
+        pt = lora.initialize_trainable(self.spec, cfg, self.seed, self.base)
+        cfg['format'] = lora.MEZO_PT_FORMAT
+        zo = lora.initialize_trainable(self.spec, cfg, self.seed, self.base)
+        torch.testing.assert_close(pt, zo, rtol=0, atol=0)
+        images = MiniImages(4)
+        sampler = lora.Directions('mezo', self.seed, 1, 1)
+        z = sampler.sample(zo, 1)
+        with patch.object(lora, 'encode', wraps=lora.encode) as calls:
+            stats = lora.mezo_step(self.spec, self.base, zo, cfg, sampler, 1, images.x, images.y)
+        self.assertEqual(calls.call_count, 2)
+        for sign, call in zip((1, -1), calls.call_args_list):
+            self.assertIs(call.args[2], images.x)
+            self.assertFalse(call.args[3].requires_grad)
+            torch.testing.assert_close(call.args[3], (pt['prompt']+sign*.001*z['prompt'])*.02)
+        for k in pt:
+            rate = cfg['lr'] if k == 'prompt' else cfg['head_lr']
+            torch.testing.assert_close(zo[k], pt[k]-rate*stats['coefficient']*z[k])
+
+    @patch('fot_transfer.g2_lora.emit')
+    @patch('fot_transfer.g2_lora.summary')
+    def test_new_commands_smoke_resume_and_isolation(self, *_):
+        data = {f'party-{i}': MiniImages(i) for i in range(3)}
+        data['val'] = MiniImages(4)
+        meta = dict(residual_scale=.02, smoke=False)
+        with TemporaryDirectory() as tmp, patch.object(lora, 'prepare', return_value=(
+                self.spec, self.base, data, meta)):
+            args = ['--device', 'cpu', '--output', tmp, '--student', tmp, '--splits', tmp, '--archive', tmp]
+            for method in ('sft', 'pt', 'mezo-pt', 'lora-adamw'):
+                a = lora.parse_args([method+'-smoke', *args])
+                lora.run(a)
+                state = torch.load(Path(tmp)/(method+'-smoke-v1')/f'{self.seed}.pt', weights_only=True)
+                cfg = state['config']
+                self.assertEqual(cfg['format'], lora.FORMATS[method])
+                self.assertEqual('adamw' in state, method != 'mezo-pt')
+                self.assertEqual(state['rows'][-1]['queries'], 4 if method == 'mezo-pt' else 2)
+                if method == 'sft':
+                    self.assertEqual(cfg['lr'], 1e-5)
+                snapshots = []
+                for i, targets in enumerate(((2, 7), (7,))):
+                    root = Path(tmp)/f'{method}-{i}'
+                    root.mkdir()
+                    report = dict(config=cfg, runs={})
+                    for target in targets:
+                        report['target'] = target
+                        lora.train_seed(root, report, self.spec, self.base, data, self.seed)
+                    snapshots.append(torch.load(root/f'{self.seed}.pt', weights_only=True))
+                torch.testing.assert_close(snapshots[0]['trainable'], snapshots[1]['trainable'], atol=0, rtol=0)
+                self.assertEqual(snapshots[0]['rows'][-1], snapshots[1]['rows'][-1])
+
     def test_zero_start_and_qv_only_training(self):
         params = lora.initialize_trainable(self.spec, self.cfg, self.seed)
         ops = lora.LoRAOps(self.base, params, self.cfg)

@@ -72,6 +72,37 @@ bash s-vit/fot_transfer/run_g2_cifar.sh mezo-group-status --arms C --details
 
 `report.json` 中的相对位移为各组参数相对自身初始值的净位移 L2 除以初始 L2。差分系数的均值、绝对值均值、最大绝对值与均方根按相邻验证点之间的更新统计，`count` 给出区间步数。第 10,002 和 20,004 步对应区间仅有 2 和 4 步，解读时应结合相邻长区间。`--details` 显示全部验证节点和各层 RSA 分母、GeLU 输入的最小值与最大值。首次记录越界只代表首次观测到异常的验证点。旧 A 组没有新增的逐层范围与系数统计。
 
+## 补齐一阶 AdamW 与零阶提示微调
+
+以下四组采用相同的 G2 ViT-B/16、随机分类头、BS 4 和数据顺序，与全参数 MeZO 使用独立的输出目录。原 `lora` 命令仍使用 Adam。新命令 `lora-adamw` 另存结果，保留原 Q/V 低秩结构、秩 4 和 α=4。
+
+| 命令 | 更新参数 | 优化器 | 分类头以外的学习率 | 分类头学习率 |
+| --- | --- | --- | ---: | ---: |
+| `sft` | 全模型 85,806,346 个 | AdamW | 1e-5 | 1e-3 |
+| `lora-adamw` | Q/V 低秩矩阵和分类头 155,146 个 | AdamW | 1e-4 | 1e-3 |
+| `pt` | 3 个浅层提示和分类头 9,994 个 | AdamW | 1e-3 | 1e-3 |
+| `mezo-pt` | 3 个浅层提示和分类头 9,994 个 | MeZO | 1e-4 | 1e-4 |
+
+表中为初始实验配置。AdamW 两组参数均使用 0.01 的权重衰减，可用 `--weight-decay` 修改。两种 PT 的提示均在加入位置编码后插入 CLS 与图像块之间。提示在残差校准前的坐标下以标准差 0.05 的高斯分布初始化，前向时乘以骨干的残差缩放系数。报告中提示位移使用缩放前的坐标。PT 的梯度经过冻结骨干，MeZO-PT 在分类头和提示的联合空间采样一个高斯方向，同批执行两次完整前向，扰动尺度默认 1e-3。所有方法均以平均交叉熵训练。
+
+先在分配到的 GPU 上顺序进行单种子 1,200 步试验。下面以 GPU 1 为例。若要在两张卡上并行，可将方法列表拆成两组，分别指定设备。每个方法仅运行一个实例。
+
+```bash
+for method in sft mezo-pt pt lora-adamw; do
+    CUDA_VISIBLE_DEVICES=1 bash s-vit/fot_transfer/run_g2_cifar.sh "$method" --pilot || break
+done
+```
+
+在另一终端使用相同的输出根目录查看状态。
+
+```bash
+for method in sft mezo-pt pt lora-adamw; do
+    bash s-vit/fot_transfer/run_g2_cifar.sh "$method-status"
+done
+```
+
+去掉 `--pilot` 可接续运行 3 个种子各 5 轮，每种子 50,010 步。正式输出在 `$G2_CIFAR_OUT/<命令>-v1/`。每个种子仅保留最近一次验证后的检查点。SFT 包含完整模型和 AdamW 状态，每份约 1 GB，需预留写入临时文件的空间。独立两步自检使用命令后缀 `-smoke`，例如 `sft-smoke`。修改学习率或其他配置时请使用新的输出根目录。
+
 ## 一阶 LoRA 对照
 
 在 12 个 Transformer 块的 Q、V 投影上分别增加低秩分支，输出增量为 `(alpha/rank) * B(Ax)`。设输入维度为 D，A 的元素在 `[-1/√D, 1/√D]` 上均匀采样，B 从零开始。冻结原始骨干和 K 投影，反向传播更新 LoRA 和随机初始化的分类头。默认秩和 alpha 均为 4，LoRA 有 147,456 个参数，分类头有 7,690 个参数。两组参数使用 Adam，学习率分别为 1e-4 和 1e-3。损失为平均交叉熵。
