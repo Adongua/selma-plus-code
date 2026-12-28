@@ -49,6 +49,44 @@ class LoRATests(unittest.TestCase):
             self.assertFalse(ops.penalties)
             torch.testing.assert_close(self.base, original, rtol=0, atol=0)
 
+    def test_original_adamw_scopes_and_standard_ops(self):
+        images = MiniImages(4)
+        block = self.spec['blocks'][0]
+        del block['gelu_mu']
+        block['paths'] = ['softmax'] * 3
+        ref = lora.initialize_trainable(self.spec, self.cfg, self.seed)
+        for method, fmt in lora.ORIGINAL_FORMATS.items():
+            cfg = dict(self.cfg, format=fmt, weight_decay=.01)
+            if method == 'pt':
+                cfg.update(tokens=3, prompt_std=.05)
+            params = lora.initialize_trainable(self.spec, cfg, self.seed, self.base)
+            self.assertEqual(set(params), {'sft': set(self.base), 'lora-adamw': set(ref),
+                                          'pt': {'head.weight', 'head.bias', 'prompt'}}[method])
+            torch.testing.assert_close(params['head.weight'], ref['head.weight'])
+            ops = lora.make_ops(self.base, params, cfg)
+            self.assertNotIsInstance(ops, StudentOps)
+            q, k, v = torch.randn(3, 2, 3, 5, 2)
+            torch.testing.assert_close(ops.attention(q, k, v, block, self.spec),
+                                       F.scaled_dot_product_attention(q, k, v))
+            torch.testing.assert_close(ops.gelu(q), F.gelu(q))
+            x = torch.randn(4, 6) * .001
+            torch.testing.assert_close(ops.norm(x, 'norm', 1e-6), F.layer_norm(x, (6,), eps=1e-6))
+            logits, _ = lora.predict(self.spec, ops, images.x, cfg)
+            F.cross_entropy(logits, images.y).backward()
+            self.assertTrue(all(p.grad is not None and torch.isfinite(p.grad).all()
+                                for p in params.values()))
+            lora.adam(params, cfg).step()
+            self.assertIsNone(lora.evaluate(self.spec, self.base, params, images, cfg)['failures'])
+
+    def test_original_cli_requires_one_source_and_first_order(self):
+        args = ['--output', '.', '--archive', '.', '--splits', '.', '--original-checkpoint', 'a.npz']
+        self.assertEqual(lora.parse_args(['sft', *args]).original_checkpoint, Path('a.npz'))
+        with patch('sys.stderr'):
+            with self.assertRaises(SystemExit):
+                lora.parse_args(['mezo-pt', *args])
+            with self.assertRaises(SystemExit):
+                lora.parse_args(['pt', *args, '--student', '.'])
+
     def test_prompt_pair_mezo_uses_two_full_probes(self):
         cfg = dict(self.cfg, format=lora.PT_FORMAT, meta=dict(residual_scale=.02),
                    tokens=3, prompt_std=.05, sigma=.001)

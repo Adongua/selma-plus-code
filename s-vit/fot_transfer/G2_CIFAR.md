@@ -2,6 +2,32 @@
 
 这组实验测量 ImageNet 特征蒸馏后的迁移能力，以及在公开分类头上继续做两次前向的 LOZO 能带来多少增益。全程不启动通信进程，不需要 ImageNet 图片、教师模型或三方环境。
 
+## 原始 ViT-B/16 三组基线与 G2 ZO-SFT
+
+在服务器仓库根目录激活 `selma-plus` 环境后执行。以下示例使用三张卡，避开 GPU 1。若四张卡均可用，改用 `CUDA_VISIBLE_DEVICES=0,1,2,3` 可同时启动四组。未设置时仅使用 GPU 0，逐组执行。
+
+```bash
+CUDA_VISIBLE_DEVICES=0,2,3 bash s-vit/fot_transfer/run_cifar10_four.sh run
+# 在另一终端查看四组正式进度
+bash s-vit/fot_transfer/run_cifar10_four.sh status
+```
+
+| 顺序 | 方法 | 模型与更新范围 | 优化器 | 骨干或适配参数学习率 | 分类头学习率 |
+| --- | --- | --- | --- | ---: | ---: |
+| 1 | ZO-SFT | 特征蒸馏后的 G2，全参数 | MeZO，σ=1e-4 | 1e-5 | 1e-5 |
+| 2 | SFT | 原始 ViT-B/16，全参数 | AdamW | 1e-5 | 1e-3 |
+| 3 | PT | 原始 ViT-B/16，3 个浅层提示 token 和分类头 | AdamW | 1e-3 | 1e-3 |
+| 4 | LoRA | 原始 ViT-B/16，各层 Q、V 的低秩矩阵和分类头，r=α=4 | AdamW | 1e-4 | 1e-3 |
+
+三组基线读取 Google ImageNet-21K 权重 `~/home/models/ViT-B_16.npz` 并校验 SHA-256。使用标准 Softmax、GeLU 和 LayerNorm，关闭 dropout，AdamW 权重衰减为 0.01。原始模型不做 G2 的算子范围检查。旧入口 `run_g2_cifar.sh sft`、`pt` 和 `lora-adamw` 仍使用 G2，旧结果仅作同骨干对照。跨骨干比较反映了模型与微调方法的共同影响。
+
+四组均按种子 20261107、20261108、20261109 顺序独立运行。共用相同的随机分类头初始化规则、训练顺序和图像预处理。每个种子训练 5 轮，BS=4，每轮 40,000 张、10,002 步，报告第 50,010 步在 5,000 张验证图上的 Top-1 和 CE。官方测试集保持关闭。
+
+每张指定的卡一次运行一组，空闲后领取下一组。某组失败时其余组继续，最终返回非零状态。使用 `smoke` 代替 `run` 可单独检查每组两步训练。正式运行中断后重跑同一命令会从各自已保存的验证点恢复，已完成的组会跳过训练。
+
+- 三组基线在 `~/home/tmp/vitb16-cifar10-four-v1/original-vit-b16/` 下分别保存。四组日志在同级的 `logs/` 下，根目录可用 `CIFAR10_FOUR_OUT` 指定。
+- ZO-SFT 默认沿用 `~/home/tmp/g2-mezo-cifar10-lr1e-5-v1/mezo-full-v1/` 的同配置预实验，配置不匹配时停止该组。两轮分组诊断的检查点不参与续跑。可用 `CIFAR10_ZO_OUT` 指定另一输出根目录。
+
 ## 运行
 
 ```bash

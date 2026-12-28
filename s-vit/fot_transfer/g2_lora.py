@@ -1,4 +1,4 @@
-"""Matched G2 CIFAR-10 accuracy runs for SFT, Q/V LoRA and shallow prompts."""
+"""CIFAR-10 SFT, Q/V LoRA and shallow prompts on the original or G2 ViT-B/16."""
 import argparse
 import fcntl
 import json
@@ -19,6 +19,7 @@ from .full_zo import Directions
 from .g2_cifar import metrics, prepare
 from .g2_fozo import SEEDS, encode, initialize
 from .grid_fot import training_stream
+from .vit21k_original import OriginalOps
 
 PILOT = 1200
 MEZO_FORMAT = 'g2_mezo_lora_v1'
@@ -28,7 +29,9 @@ PT_FORMAT = 'g2_pt_adamw_v1'
 FORMATS = {'lora': 'g2_lora_v1', 'mezo-lora': MEZO_FORMAT,
            'lora-adamw': 'g2_lora_adamw_v1', 'sft': SFT_FORMAT, 'pt': PT_FORMAT,
            'mezo-pt': MEZO_PT_FORMAT}
-PROMPTS = (PT_FORMAT, MEZO_PT_FORMAT)
+ORIGINAL_FORMATS = {name: FORMATS[name].replace('g2_', 'original_') for name in ('sft', 'pt', 'lora-adamw')}
+SFT = (SFT_FORMAT, ORIGINAL_FORMATS['sft'])
+PROMPTS = (PT_FORMAT, MEZO_PT_FORMAT, ORIGINAL_FORMATS['pt'])
 ZERO_ORDER = (MEZO_FORMAT, MEZO_PT_FORMAT)
 
 
@@ -38,7 +41,7 @@ def initialize_trainable(spec, cfg, seed, base=None):
                         seed, device)
     head = states['fozo_head']
     trainable = {'head.'+k: nn.Parameter(v) for k, v in head.items()}
-    if cfg.get('format') == SFT_FORMAT:
+    if cfg.get('format') in SFT:
         # Keep the pretrained tensors immutable across seeds and restarts.
         trainable.update({k: nn.Parameter(v.detach().clone()) for k, v in base.items()
                           if not k.startswith('head.')})
@@ -64,11 +67,7 @@ class TransferOps(StudentOps):
             super().check(x, bound, site)
 
 
-class LoRAOps(TransferOps):
-    def __init__(self, base, trainable, cfg, audit=False):
-        super().__init__({**base, **trainable}, audit=audit)
-        self.scale = cfg['alpha']/cfg['rank']
-
+class QVLoRA:
     def linear(self, x, name):
         out = super().linear(x, name)
         if not name.endswith('.qkv'):
@@ -84,8 +83,24 @@ class LoRAOps(TransferOps):
         return torch.cat((q+residual('q'), k, v+residual('v')), dim=-1)
 
 
+class LoRAOps(QVLoRA, TransferOps):
+    def __init__(self, base, trainable, cfg, audit=False):
+        super().__init__({**base, **trainable}, audit=audit)
+        self.scale = cfg['alpha']/cfg['rank']
+
+
+class OriginalLoRAOps(QVLoRA, OriginalOps):
+    def __init__(self, params, cfg):
+        super().__init__(params)
+        self.scale = cfg['alpha']/cfg['rank']
+
+
 def make_ops(base, trainable, cfg, audit=False):
-    if cfg.get('format') in PROMPTS or cfg.get('format') == SFT_FORMAT:
+    if cfg.get('format') in ORIGINAL_FORMATS.values():
+        if cfg['format'] == ORIGINAL_FORMATS['lora-adamw']:
+            return OriginalLoRAOps({**base, **trainable}, cfg)
+        return OriginalOps({**base, **trainable}, prompt_tokens=cfg.get('tokens', 0))
+    if cfg.get('format') in PROMPTS or cfg.get('format') in SFT:
         return TransferOps({**base, **trainable}, audit=audit, prompt_tokens=cfg.get('tokens', 0))
     return LoRAOps(base, trainable, cfg, audit)
 
@@ -94,7 +109,9 @@ def predict(spec, ops, x, cfg):
     if not ops.prompt_tokens:
         return classify(spec, ops, x)
     # Optimize the same unscaled prompt coordinates in PT and MeZO-PT.
-    prompt = ops.params['prompt'] * cfg['meta']['residual_scale']
+    prompt = ops.params['prompt']
+    if cfg['format'] != ORIGINAL_FORMATS['pt']:
+        prompt = prompt * cfg['meta']['residual_scale']
     features = encode(spec, ops, x, prompt)
     logits = ops.linear(features, 'head')
     ops.check(logits, 64, 'logits')
@@ -147,8 +164,8 @@ def evaluate(spec, base, trainable, val, cfg):
     score = metrics(trainable, (torch.cat(features), torch.cat(labels)))
     if not math.isfinite(score['loss']):
         raise ArithmeticError('nonfinite validation loss')
-    score['failures'] = ops.report()['failures']
-    if cfg.get('format') in PROMPTS or cfg.get('format') == SFT_FORMAT:
+    score['failures'] = None if isinstance(ops, OriginalOps) else ops.report()['failures']
+    if cfg.get('format') in PROMPTS or cfg.get('format') in SFT:
         return score
     b_norm = torch.linalg.vector_norm(torch.stack(
         [v.norm() for k, v in trainable.items() if k.endswith('.B')])).item()
@@ -240,7 +257,7 @@ def train_seed(root, report, spec, base, data, seed):
             row.update(queries=(2 if mezo else 1)*step, head_delta_l2=head_delta)
         if 'prompt' in trainable:
             row['prompt_delta_l2'] = (trainable['prompt'].detach()-initial_prompt).norm().item()
-        elif cfg.get('format') == SFT_FORMAT:
+        elif cfg.get('format') in SFT:
             row['backbone_delta_l2'] = torch.linalg.vector_norm(torch.stack([
                 (v.detach()-base[k]).norm() for k, v in trainable.items()
                 if not k.startswith('head.')])).item()
@@ -260,7 +277,11 @@ def train_seed(root, report, spec, base, data, seed):
 def summary(report):
     cfg = report['config']
     mezo = cfg.get('format') in ZERO_ORDER
-    method = next(name for name, fmt in FORMATS.items() if fmt == cfg['format'])
+    original = cfg['format'] in ORIGINAL_FORMATS.values()
+    formats = ORIGINAL_FORMATS if original else FORMATS
+    method = next(name for name, fmt in formats.items() if fmt == cfg['format'])
+    if original:
+        print('原始 Google ViT-B/16 ImageNet-21K | G2 范围检查不适用')
     opt = 'MeZO' if mezo else 'AdamW' if 'weight_decay' in cfg else 'Adam'
     settings = ''.join(f" | {key}={cfg[key]:g}" for key in
                        ('rank', 'alpha', 'tokens', 'sigma', 'weight_decay') if key in cfg)
@@ -279,8 +300,9 @@ def summary(report):
             last = rows[-1]
             delta = ''.join(f" | {key} {last[key]:.6g}" for key in
                             ('b_norm', 'head_delta_l2', 'backbone_delta_l2', 'prompt_delta_l2') if key in last)
+            audit = '' if original else f" | 验证越界 {last['failures']}"
             print(f"{seed} | 已保存 {last['step']} 步 | {rows[0]['top1']:.2%} → {last['top1']:.2%} "
-                  f"| CE {last['loss']:.6f}{delta} | 验证越界 {last['failures']}")
+                  f"| CE {last['loss']:.6f}{delta}{audit}")
         for row in rows:
             by_step.setdefault(row['step'], []).append(row)
     for step, rows in sorted(by_step.items()):
@@ -296,7 +318,9 @@ def summary(report):
 def run(a):
     method = a.stage.removesuffix('-smoke').removesuffix('-status')
     smoke = a.stage.endswith('-smoke')
-    root = a.output/(method + ('-smoke-v1' if smoke else '-v1'))
+    original = a.original_checkpoint is not None
+    output = a.output/'original-vit-b16' if original else a.output
+    root = output/(method + ('-smoke-v1' if smoke else '-v1'))
     path = root/'report.json'
     if a.stage.endswith('-status'):
         if path.exists():
@@ -305,11 +329,12 @@ def run(a):
             print(f'未找到正式报告 {path}')
         return
     torch.set_float32_matmul_precision('highest')
-    spec, params, data, meta = prepare(a, smoke)
+    spec, params, data, meta = prepare(a, smoke, original_checkpoint=a.original_checkpoint)
     sizes = [len(data[f'party-{i}']) for i in range(3)]
     if not smoke and sizes + [len(data['val'])] != [13334, 13333, 13333, 5000]:
         raise ValueError('Unexpected train/validation split')
-    cfg = dict(format=FORMATS[method], meta=meta, device=a.device, batch_size=4,
+    cfg = dict(format=(ORIGINAL_FORMATS if original else FORMATS)[method],
+               meta=meta, device=a.device, batch_size=4,
                lr=a.lr, head_lr=a.head_lr, eval_batch=a.eval_batch,
                steps_per_epoch=sum(math.ceil(n/4) for n in sizes))
     if 'lora' in method:
@@ -358,7 +383,10 @@ def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('stage', choices=[name+suffix for name in FORMATS
                                           for suffix in ('', '-smoke', '-status')])
-    for key in ('student', 'archive', 'splits', 'output'):
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument('--student', type=Path)
+    source.add_argument('--original-checkpoint', type=Path)
+    for key in ('archive', 'splits', 'output'):
         parser.add_argument('--'+key, type=Path, required=True)
     parser.add_argument('--device', choices=['cpu', 'cuda'], default='cuda')
     parser.add_argument('--eval-batch', type=int, default=16)
@@ -372,6 +400,8 @@ def parse_args(argv=None):
     parser.add_argument('--weight-decay', type=float, help='AdamW only (default 0.01)')
     args = parser.parse_args(argv)
     method = args.stage.removesuffix('-smoke').removesuffix('-status')
+    if args.original_checkpoint is not None and method not in ORIGINAL_FORMATS:
+        parser.error('--original-checkpoint only supports sft, pt and lora-adamw')
     mezo = FORMATS[method] in ZERO_ORDER
     if 'lora' not in method and (args.rank is not None or args.alpha is not None):
         parser.error('--rank and --alpha only apply to LoRA')

@@ -224,8 +224,8 @@ def status(root):
         print('selected', info['selected_step'], info['selected'])
 
 
-def prepare(a, smoke, *, dataset='cifar10'):
-    """Load the same student, transform and split for probes, LOZO and FoT."""
+def prepare(a, smoke, *, dataset='cifar10', original_checkpoint=None):
+    """Share transforms and splits across the G2 student and original ViT baselines."""
     torch.set_num_threads(1)
     if dataset == 'cifar100':
         from .cifar100 import prepare_data
@@ -240,7 +240,11 @@ def prepare(a, smoke, *, dataset='cifar10'):
         classes = 10
     else:
         raise ValueError('unknown transfer dataset')
-    spec, params, meta = load_source(a.student, smoke, classes=classes)
+    if original_checkpoint is None:
+        spec, params, meta = load_source(a.student, smoke, classes=classes)
+    else:
+        from .vit21k_original import load_original
+        spec, params, meta = load_original(original_checkpoint, smoke, classes=classes)
     labels = archive['train'][1]
     if smoke:
         for key in ('public', 'val'):
