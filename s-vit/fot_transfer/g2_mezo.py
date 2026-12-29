@@ -72,13 +72,8 @@ def summary(report):
               f"| 较初始 {statistics.mean(r['gain_pp'] for r in rows):+.3f} pp")
 
 
-@torch.no_grad()
-def train_seed(root, report, spec, base, data, seed):
-    cfg, target = report['config'], report['target']
-    device = cfg['device']
-    head = initialize(spec, dict(head_std=cfg['head_std'], tokens=3, prompt_std=0.),
-                      seed, device)['fozo_head']
-    initial = {**base, **{'head.'+k: v for k, v in head.items()}}
+def restore_seed(root, report, initial, seed):
+    cfg = report['config']
     checkpoint = root/f'{seed}.pt'
     rows = report['runs'].setdefault(str(seed), [])
     if checkpoint.exists() and not cfg['meta'].get('smoke', False):
@@ -86,12 +81,23 @@ def train_seed(root, report, spec, base, data, seed):
         if state['config'] != cfg or state['seed'] != seed or state['rows'][:len(rows)] != rows:
             raise ValueError('Incompatible MeZO checkpoint')
         rows = report['runs'][str(seed)] = state['rows']
-        params = {k: v.to(device) for k, v in state['params'].items()}
+        params = {k: v.to(cfg['device']) for k, v in state['params'].items()}
         del state
     elif rows:
         raise FileNotFoundError(checkpoint)
     else:
         params = initial
+    return checkpoint, rows, params
+
+
+@torch.no_grad()
+def train_seed(root, report, spec, base, data, seed):
+    cfg, target = report['config'], report['target']
+    device = cfg['device']
+    head = initialize(spec, dict(head_std=cfg['head_std'], tokens=3, prompt_std=0.),
+                      seed, device)['fozo_head']
+    initial = {**base, **{'head.'+k: v for k, v in head.items()}}
+    checkpoint, rows, params = restore_seed(root, report, initial, seed)
     ops = StudentOps(params)
     sampler = ScaledDirections('mezo', seed, cfg['meta']['residual_scale'])
     zero = base['cls'].new_zeros(spec['patches'], spec['dim'])
@@ -148,7 +154,7 @@ def inputs(a, smoke):
     return spec, base, data, cfg
 
 
-def run_experiment(root, spec, base, data, cfg, target, seeds, final_status):
+def run_experiment(root, spec, base, data, cfg, target, seeds, final_status, *, trainer=None):
     path = root/'report.json'
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
     with (root/'run.lock').open('a') as lock:
@@ -167,7 +173,7 @@ def run_experiment(root, spec, base, data, cfg, target, seeds, final_status):
         write_json(path, report)
         try:
             for seed in seeds:
-                train_seed(root, report, spec, base, data, seed)
+                (trainer or train_seed)(root, report, spec, base, data, seed)
         except (Exception, KeyboardInterrupt) as exc:
             report.update(status='interrupted' if isinstance(exc, KeyboardInterrupt) else 'failed',
                           error=repr(exc))
