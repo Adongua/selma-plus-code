@@ -1,4 +1,4 @@
-"""Stratified internal splits of Tiny-ImageNet-200 train, for frozen G2 probes."""
+"""Stratified Tiny-ImageNet-200 train splits shared by original and G2 ViT-B/16."""
 import argparse
 from contextlib import nullcontext
 import hashlib
@@ -75,9 +75,13 @@ class TinyImages(CifarData):
         return transform(rgb), int(self.labels[idx])
 
 
-def prepare_tiny(args, smoke):
+def prepare_tiny(args, smoke, *, original_checkpoint=None):
     torch.set_num_threads(1)
-    spec, params, meta = load_source(args.student, smoke, classes=200)
+    if original_checkpoint is None:
+        spec, params, meta = load_source(args.student, smoke, classes=200)
+    else:
+        from .vit21k_original import load_original
+        spec, params, meta = load_original(original_checkpoint, smoke, classes=200)
     archive, split = prepare_data(args.archive, args.splits)
     groups = dict(split['indices'])
     if smoke:

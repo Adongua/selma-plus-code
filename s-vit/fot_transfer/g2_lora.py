@@ -1,4 +1,4 @@
-"""CIFAR SFT, Q/V LoRA and shallow prompts on the original or G2 ViT-B/16."""
+"""CIFAR and Tiny-ImageNet SFT, Q/V LoRA and shallow prompts on ViT-B/16."""
 import argparse
 import fcntl
 import json
@@ -284,7 +284,8 @@ def summary(report):
     opt = 'MeZO' if mezo else 'AdamW' if 'weight_decay' in cfg else 'Adam'
     settings = ''.join(f" | {key}={cfg[key]:g}" for key in
                        ('rank', 'alpha', 'tokens', 'sigma', 'weight_decay') if key in cfg)
-    name = 'CIFAR-100' if cfg.get('dataset') == 'cifar100' else 'CIFAR-10'
+    name = {'cifar10': 'CIFAR-10', 'cifar100': 'CIFAR-100',
+            'tiny-imagenet': 'Tiny-ImageNet'}[cfg.get('dataset', 'cifar10')]
     print(f"{name} {method} | {opt} | {report['status']} | BS={cfg['batch_size']}{settings}"
           f" | lr={cfg['lr']:g} | head_lr={cfg['head_lr']:g} "
           f"| 目标 {report['target']} 步 | 可训练参数 {report.get('trainable_parameters', '初始化中')}")
@@ -332,9 +333,15 @@ def run(a):
             print(f'未找到正式报告 {path}')
         return
     torch.set_float32_matmul_precision('highest')
-    spec, params, data, meta = prepare(a, smoke, dataset=a.dataset, original_checkpoint=a.original_checkpoint)
+    if a.dataset == 'tiny-imagenet':
+        from .tiny_imagenet import prepare_tiny
+        spec, params, data, meta = prepare_tiny(a, smoke, original_checkpoint=a.original_checkpoint)
+        expected = [26667, 26667, 26666, 10000]
+    else:
+        spec, params, data, meta = prepare(a, smoke, dataset=a.dataset, original_checkpoint=a.original_checkpoint)
+        expected = [13334, 13333, 13333, 5000]
     sizes = [len(data[f'party-{i}']) for i in range(3)]
-    if not smoke and sizes + [len(data['val'])] != [13334, 13333, 13333, 5000]:
+    if not smoke and sizes + [len(data['val'])] != expected:
         raise ValueError('Unexpected train/validation split')
     cfg = dict(format=(ORIGINAL_FORMATS if original else FORMATS)[method],
                meta=meta, device=a.device, batch_size=4,
@@ -348,7 +355,7 @@ def run(a):
         cfg.update(sigma=a.sigma)
     elif method != 'lora':
         cfg.update(weight_decay=a.weight_decay)
-    if a.dataset == 'cifar100':
+    if a.dataset != 'cifar10':
         cfg['dataset'] = a.dataset
     target = transfer_steps(cfg['steps_per_epoch'], dataset=a.dataset, smoke=smoke, pilot=a.pilot)
     seeds = SEEDS[:1] if smoke or a.pilot else SEEDS
@@ -395,8 +402,8 @@ def parse_args(argv=None):
         parser.add_argument('--'+key, type=Path, required=True)
     parser.add_argument('--device', choices=['cpu', 'cuda'], default='cuda')
     parser.add_argument('--eval-batch', type=int, default=16)
-    parser.add_argument('--dataset', choices=['cifar10', 'cifar100'], default='cifar10')
-    parser.add_argument('--pilot', action='store_true', help='one seed, 1200 steps on CIFAR-10 or one epoch on CIFAR-100')
+    parser.add_argument('--dataset', choices=['cifar10', 'cifar100', 'tiny-imagenet'], default='cifar10')
+    parser.add_argument('--pilot', action='store_true', help='one seed, one epoch on CIFAR-100 or 1200 steps otherwise')
     parser.add_argument('--rank', type=int)
     parser.add_argument('--alpha', type=float)
     parser.add_argument('--lr', type=float)
@@ -408,6 +415,8 @@ def parse_args(argv=None):
     method = args.stage.removesuffix('-smoke').removesuffix('-status')
     if args.original_checkpoint is not None and method not in ORIGINAL_FORMATS:
         parser.error('--original-checkpoint only supports sft, pt and lora-adamw')
+    if args.dataset == 'tiny-imagenet' and args.original_checkpoint is None:
+        parser.error('Tiny-ImageNet baselines require --original-checkpoint')
     mezo = FORMATS[method] in ZERO_ORDER
     if 'lora' not in method and (args.rank is not None or args.alpha is not None):
         parser.error('--rank and --alpha only apply to LoRA')

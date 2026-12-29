@@ -1,4 +1,29 @@
-# Tiny-ImageNet 上的 G2 ViT-B/16 明文分类头微调
+# Tiny-ImageNet 上的 ViT-B/16 明文微调
+
+## 原始 ViT-B/16 的三组一阶基线
+
+使用 `~/home/models/ViT-B_16.npz` 的 Google ImageNet-21K 权重，保留原始注意力、GeLU 和 LayerNorm。三组各自从随机初始化的 200 类分类头开始，复用下文 LP 的 80,000 张训练图和 10,000 张内部验证图。数据分片、预处理、样本顺序、批量、种子、轮次及末轮统计口径均与 LP 一致。优化器为 AdamW，权重衰减为 0.01，分类头学习率为 1e-3。
+
+| 方法 | 除分类头外更新的参数 | 对应学习率 | 总可训练参数 |
+| --- | --- | ---: | ---: |
+| PT | 3 个浅层提示 token | 1e-3 | 156,104 |
+| LoRA | 所有层 Q、V 的低秩矩阵，r=α=4 | 1e-4 | 301,256 |
+| SFT | 全部骨干参数 | 1e-5 | 85,952,456 |
+
+在激活 `selma-plus` 的服务器仓库根目录运行。用可用的 GPU 编号替换示例中的 0。队列只按所选卡数分配任务，不会检测其他进程是否正在占用这些卡。
+
+```bash
+# 单卡依次运行 PT、LoRA、SFT，每组 3 个种子，每种子 5 轮
+CUDA_VISIBLE_DEVICES=0 bash s-vit/fot_transfer/run_tiny_baselines.sh run
+# 另一终端查看进度和验证结果
+bash s-vit/fot_transfer/run_tiny_baselines.sh status
+```
+
+需要选择任务时可在模式后追加组名，如 `run pt lora`。多卡时每张卡同时运行一组，完成后接续下一组。可用 `smoke` 单独自检两步，或用 `pilot` 跑首个种子的前 1,200 步，随后 `run` 从最近保存的验证点继续。不要在两个终端同时运行同一组。训练 BS 固定为 4，可通过 `TINY_EVAL_BATCH` 在首次启动前调整验证批量，默认为 16，续跑时保持一致。
+
+默认输出根目录为 `~/home/tmp/vitb16-tiny-imagenet-baselines-v1/`，可用 `TINY_BASELINES_OUT` 指定新目录。日志位于 `logs/<组名>-<模式>.log`。正式报告和检查点位于 `original-vit-b16/{pt,lora-adamw,sft}-v1/`，每个种子保留一个检查点，SFT 包含全模型和 AdamW 状态。可通过 `VIT21K_CHECKPOINT` 指定预训练权重。数据位置和划分文件沿用下文的 `TINY_IMAGENET_ROOT` 和 `G2_TINY_SPLITS`。
+
+## G2 骨干上的线性探测
 
 沿用 CIFAR 的精确交叉熵梯度和 Adam。冻结 ImageNet 特征蒸馏并经 G2 转换的骨干，缓存 FP32 CLS 特征，只训练随机初始化的 768→200 线性分类头，共 153,800 个参数。权重从标准差 0.001 的零均值正态分布采样，偏置为零。全程无提示、无骨干反向传播。
 
