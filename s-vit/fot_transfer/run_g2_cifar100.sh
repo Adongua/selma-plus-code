@@ -21,6 +21,8 @@ case "$stage" in
             --checkpoint "${VIT21K_CHECKPOINT:-$base/models/ViT-B_16.npz}" "$@" ;;
     multiq|multiq-smoke|multiq-status)
         exec python -u -m fot_transfer.g2_cifar100_multiq "$stage" --output "$out" "$@" ;;
+    blocks|blocks-smoke|blocks-status)
+        exec python -u -m fot_transfer.g2_cifar100_blocks "$stage" --output "$out" "$@" ;;
     optim|optim-smoke|optim-status)
         exec python -u -m fot_transfer.g2_cifar100_optim "$stage" --output "$out" "$@" ;;
     lr-length|lr-length-smoke|lr-length-status)
@@ -28,7 +30,7 @@ case "$stage" in
     logits|logits-smoke|logits-status|logits-adam|logits-adam-smoke|logits-adam-status)
         exec python -u -m fot_transfer.g2_cifar100_logits "$stage" --output "$out" "$@" ;;
     fozo|fozo-smoke|fozo-status) ;;
-    *) echo "usage: bash run_g2_cifar100.sh prepare|{fozo,diagnose,multiq,optim,lr-length,logits,logits-adam}[-smoke|-status]" >&2; exit 2 ;;
+    *) echo "usage: bash run_g2_cifar100.sh prepare|{fozo,diagnose,multiq,blocks,optim,lr-length,logits,logits-adam}[-smoke|-status]" >&2; exit 2 ;;
 esac
 exec python -u -m fot_transfer.g2_fozo "$stage" --epochs 5 --run-name fozo-random-5ep-v1 "$@" \
     --dataset cifar100 --student "$src/train-feature" --output "$out" \
