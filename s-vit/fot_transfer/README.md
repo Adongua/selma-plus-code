@@ -25,6 +25,34 @@ bash s-vit/fot_transfer/run_vitlite_lp.sh status
 
 默认输出为 `~/home/tmp/vitlite-cifar-lp-v1/`，可用 `VITLITE_LP_OUT` 覆盖。日志位于 `logs/`，各数据集的 `smoke/` 与 `train/` 分别存放短测、正式结果。中断后重用相同命令，已完成的特征分片和分类头轮次可复用。若显存紧张，首次运行时设置 `VITLITE_EVAL_BATCH=4` 可减小特征提取批量。明文缓存含特征和标签，验证范围记录仅用于数值诊断。
 
+## ViTLite 在 CIFAR-10 和 CIFAR-100 上的 MeZO 微调
+
+`run_vitlite_mezo.sh` 复用上述 LP 实验的 64×64 输入、学生权重、数据划分和三方轮换顺序。同一种子下三组与 LP 从相同的随机分类头开始，权重初始化标准差为 0.001，偏置为零。每步在同一批数据上沿一个联合高斯方向做正、负两次完整前向，用两次平均交叉熵的差值更新全部可训练参数。分类头也使用 MeZO。每步重新计算骨干特征。
+
+| 方法 | 更新范围 | 学习率 | 扰动尺度 | CIFAR-10 参数量 | CIFAR-100 参数量 |
+| --- | --- | ---: | ---: | ---: | ---: |
+| zo-sft | 全部骨干参数和分类头 | 1e-5 | 1e-4 | 2,729,290 | 2,746,660 |
+| zo-pt | CLS 后的 3 个浅层提示 token 和分类头 | 1e-4 | 1e-3 | 2,506 | 19,876 |
+| zo-lora | 9 层 Q、V 的 LoRA 矩阵和分类头，秩与 α 均为 4 | 1e-4 | 1e-3 | 29,578 | 46,948 |
+
+在服务器仓库根目录先跑 CIFAR-10。下例使用 3 张卡，每卡同时运行一个方法。如果只指定一张卡，三个方法会依次执行。
+
+```bash
+script=s-vit/fot_transfer/run_vitlite_mezo.sh
+CUDA_VISIBLE_DEVICES=0,1,2 bash "$script" smoke cifar10
+CUDA_VISIBLE_DEVICES=0,1,2 bash "$script" pilot cifar10
+bash "$script" status cifar10
+# 检查预实验后从已保存的验证点继续
+CUDA_VISIBLE_DEVICES=0,1,2 bash "$script" run cifar10
+```
+
+- `smoke` 单种子 2 步，在 100 张类别均衡的验证图上检查流程，单独保存。
+- `pilot` 种子 20261107，BS=4，训练 1,200 步。第 0、400、1,200 步均评估 5,000 张验证图。
+- `run` 对上述三个种子各训练 5 轮。首个种子可从预实验续跑，另两个种子独立初始化。保留每方尾批，每轮 10,002 步，每种子总共 50,010 步、100,020 次训练批前向。以第 5 轮三种子的验证 Top-1 均值和样本标准差为主结果。
+- `status` 读取预实验或正式结果。检查各方法的状态是否为 `completed`、末步是否达到 50,010 且 n=3。报告区分初始和当前的越界位置与取值范围。明文验证中的越界需要在三方实验前单独核查。
+
+数据集参数可换成 `cifar100` 或 `both`，末尾可加单个方法名，例如 `bash "$script" status cifar100 zo-pt`。省略数据集时，训练仅跑 CIFAR-10，查询默认列出六组。输出根目录默认为 `~/home/tmp/vitlite-cifar-mezo-v1`，可用 `VITLITE_MEZO_OUT` 指定。日志位于 `logs/<数据集>-<方法>-<阶段>.log`，报告位于 `<数据集>/train/<方法>/report.json`。中断后重复原命令可从最近一次保存的验证点恢复。变更权重、划分或训练配置时使用新目录。
+
 ## 数据与可比性
 
 - 输入官方 CIFAR-10 Python 归档（`cifar-10-python.tar.gz`），验证标准 MD5 `c58f30108f718f92721af3b95e74349a`。加载器在校验后用 Python pickle 读取固定成员，并不解压路径；**只应使用可信来源的官方归档**。MD5 用于检测意外损坏，不是抗攻击的真实性证明。报告另记录归档 SHA-256。

@@ -1,4 +1,4 @@
-"""CIFAR and Tiny-ImageNet SFT, Q/V LoRA and shallow prompts on ViT-B/16."""
+"""CIFAR and Tiny-ImageNet SFT, Q/V LoRA and shallow prompts on ViT-B/16 and ViTLite."""
 import argparse
 import fcntl
 import json
@@ -30,9 +30,11 @@ FORMATS = {'lora': 'g2_lora_v1', 'mezo-lora': MEZO_FORMAT,
            'lora-adamw': 'g2_lora_adamw_v1', 'sft': SFT_FORMAT, 'pt': PT_FORMAT,
            'mezo-pt': MEZO_PT_FORMAT}
 ORIGINAL_FORMATS = {name: FORMATS[name].replace('g2_', 'original_') for name in ('sft', 'pt', 'lora-adamw')}
-SFT = (SFT_FORMAT, ORIGINAL_FORMATS['sft'], MEZO_SFT_FORMAT)
-PROMPTS = (PT_FORMAT, MEZO_PT_FORMAT, ORIGINAL_FORMATS['pt'])
-ZERO_ORDER = (MEZO_FORMAT, MEZO_PT_FORMAT, MEZO_SFT_FORMAT)
+VITLITE_FORMATS = {'zo-sft': 'vitlite_mezo_sft_v1', 'zo-pt': 'vitlite_mezo_pt_v1',
+                   'zo-lora': 'vitlite_mezo_lora_v1'}
+SFT = (SFT_FORMAT, ORIGINAL_FORMATS['sft'], MEZO_SFT_FORMAT, VITLITE_FORMATS['zo-sft'])
+PROMPTS = (PT_FORMAT, MEZO_PT_FORMAT, ORIGINAL_FORMATS['pt'], VITLITE_FORMATS['zo-pt'])
+ZERO_ORDER = (MEZO_FORMAT, MEZO_PT_FORMAT, MEZO_SFT_FORMAT, *VITLITE_FORMATS.values())
 
 
 def initialize_trainable(spec, cfg, seed, base=None):
@@ -110,7 +112,7 @@ def predict(spec, ops, x, cfg):
         return classify(spec, ops, x)
     # Optimize the same unscaled prompt coordinates in PT and MeZO-PT.
     prompt = ops.params['prompt']
-    if cfg['format'] != ORIGINAL_FORMATS['pt']:
+    if cfg['format'] in (PT_FORMAT, MEZO_PT_FORMAT):
         prompt = prompt * cfg['meta']['residual_scale']
     features = encode(spec, ops, x, prompt)
     logits = ops.linear(features, 'head')
@@ -164,7 +166,10 @@ def evaluate(spec, base, trainable, val, cfg):
     score = metrics(trainable, (torch.cat(features), torch.cat(labels)))
     if not math.isfinite(score['loss']):
         raise ArithmeticError('nonfinite validation loss')
-    score['failures'] = None if isinstance(ops, OriginalOps) else ops.report()['failures']
+    audit = None if isinstance(ops, OriginalOps) else ops.report()
+    score['failures'] = None if audit is None else audit['failures']
+    if cfg.get('format') in VITLITE_FORMATS.values():
+        score['out_of_range'] = {key: audit['sites'][key] for key in audit['failures']}
     if cfg.get('format') in PROMPTS or cfg.get('format') in SFT:
         return score
     b_norm = torch.linalg.vector_norm(torch.stack(
@@ -279,6 +284,9 @@ def summary(report):
     mezo = cfg.get('format') in ZERO_ORDER
     original = cfg['format'] in ORIGINAL_FORMATS.values()
     formats = ORIGINAL_FORMATS if original else FORMATS
+    vitlite = cfg['format'] in VITLITE_FORMATS.values()
+    if vitlite:
+        formats = VITLITE_FORMATS
     method = next(name for name, fmt in formats.items() if fmt == cfg['format'])
     if original:
         print('原始 Google ViT-B/16 ImageNet-21K | G2 范围检查不适用')
@@ -287,6 +295,8 @@ def summary(report):
                        ('rank', 'alpha', 'tokens', 'sigma', 'weight_decay') if key in cfg)
     name = {'cifar10': 'CIFAR-10', 'cifar100': 'CIFAR-100',
             'tiny-imagenet': 'Tiny-ImageNet'}[cfg.get('dataset', 'cifar10')]
+    if vitlite:
+        name = 'ViTLite ' + name
     print(f"{name} {method} | {opt} | {report['status']} | BS={cfg['batch_size']}{settings}"
           f" | lr={cfg['lr']:g} | head_lr={cfg['head_lr']:g} "
           f"| 目标 {report['target']} 步 | 可训练参数 {report.get('trainable_parameters', '初始化中')}")
@@ -303,6 +313,8 @@ def summary(report):
             delta = ''.join(f" | {key} {last[key]:.6g}" for key in
                             ('b_norm', 'head_delta_l2', 'backbone_delta_l2', 'prompt_delta_l2') if key in last)
             audit = '' if original else f" | 验证越界 {last['failures']}"
+            if vitlite:
+                audit = f" | 初始越界 {rows[0]['out_of_range']} | 当前越界 {last['out_of_range']}"
             print(f"{seed} | 已保存 {last['step']} 步 | {rows[0]['top1']:.2%} → {last['top1']:.2%} "
                   f"| CE {last['loss']:.6f}{delta}{audit}")
         for row in rows:
