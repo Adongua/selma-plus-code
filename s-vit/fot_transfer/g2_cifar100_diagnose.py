@@ -60,7 +60,7 @@ def cached_data(root, report, data, spec, params, source, args, progress):
     files = report['features'].setdefault(source, {})
     result = {}
     original = None
-    if source == 'g2' and not all(k in files for k in SPLITS):
+    if source in ('g2', 'vitlite') and not all(k in files for k in SPLITS):
         params = {k: v.to(args.device, dtype=torch.float32) for k, v in params.items()
                   if not k.startswith('head.')}
     for split in SPLITS:

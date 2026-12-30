@@ -78,7 +78,7 @@ def summary(report):
     for key in ('progress', 'error'):
         if key in report:
             lines.append(f"{key} {report[key]}")
-    for split, entry in report['features'].get('g2', {}).items():
+    for split, entry in report['features'].get(cfg.get('source', 'g2'), {}).items():
         lines.append(f"{split} | {entry['samples']} 张 | 越界 {entry['ranges']['failures']}")
     for seed, rows in zip(cfg['seeds'], runs):
         if rows:
@@ -111,6 +111,13 @@ def run(args):
         spec, params, images, meta = prepare_tiny(args, smoke)
     else:
         spec, params, images, meta = prepare(args, smoke)
+    run_prepared(args, root, spec, params, images, meta, smoke)
+
+
+def run_prepared(args, root, spec, params, images, meta, smoke, *, source='g2'):
+    """Train on frozen CLS features, with separate caches for each backbone."""
+    path = root/'report.json'
+    tiny = getattr(args, 'dataset', 'cifar10') == 'tiny-imagenet'
     if smoke:
         for name in SPLITS[:-1]:
             images[name].indices = images[name].indices[:5]
@@ -125,6 +132,10 @@ def run(args):
                official_test_read=False, public_head_used=False)
     if tiny:
         cfg.update(format='g2_tiny_imagenet_exact_adam_v1', dataset='Tiny-ImageNet', classes=200)
+    if source == 'vitlite':
+        cfg.update(format='vitlite_lp_v1', source=source, classes=spec['classes'],
+                   dataset=f"ViTLite CIFAR-{spec['classes']}", device='cpu',
+                   feature_device=args.device)
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
     report = dict(config=cfg, features={}, runs={})
     if path.exists():
@@ -144,11 +155,13 @@ def run(args):
         emit('exact_adam_progress', **row)
 
     try:
-        data = cached_data(root, report, images, spec, params, 'g2', args, progress)
+        data = cached_data(root, report, images, spec, params, source, args, progress)
+        if cfg['device'] == 'cpu' and args.device == 'cuda':
+            torch.cuda.empty_cache()
         for name in SPLITS[:-1]:
             data[name].x = F.pad(data[name].x, (0, 1), value=1.)
         val = data['val']
-        data['val'] = Cached(val.x.to(args.device), val.y.to(args.device))
+        data['val'] = Cached(val.x.to(cfg['device']), val.y.to(cfg['device']))
         for seed in cfg['seeds']:
             train_seed(root, report, data, seed, progress)
     except Exception as exc:

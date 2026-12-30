@@ -4,6 +4,27 @@
 
 标准 ViT-B/16 的独立对照见 [ImageNet-21K 冻结骨干与零阶分类头](VIT21K.md)。
 
+## ViTLite 在 CIFAR-10 和 CIFAR-100 上的线性探测
+
+运行入口为 `run_vitlite_lp.sh`。该明文实验使用三方开销实验中的固定 hAttention ViTLite，9 层、12 头、192 维、64×64 输入。默认读取 `~/home/tmp/hattention-distill-0.5-resume200-v1/epoch-0189.pt` 和仓库内的 `mpcvit/mpcvit_checkpoints/mpcvit_tinyimagenet-0.3-kd.pth.tar`，加载时校验两者的关联。可通过 `VITLITE_STUDENT`、`VITLITE_CHECKPOINT` 指定路径。该学生的训练数据来自 Tiny-ImageNet，内部划分与上游训练样本的重叠需单独核查。
+
+复用 ViT-B/16 的 CIFAR 划分，每个数据集包含 40,000 张训练图和 5,000 张内部验证图。公开集和官方测试集不参与。图像按 ViTLite 的预处理方式缩放和归一化。每个分片只提取一次 FP32 CLS 特征，随后在 CPU 上训练随机初始化的分类头。使用精确梯度和 Adam，学习率 1e-3，BS=4，种子为 20261107、20261108、20261109。每个种子训练 5 轮，共 50,010 步，报告末轮验证 Top-1 的均值和样本标准差。
+
+在服务器仓库根目录选择下列命令。单卡顺序处理两个数据集，两张卡可同时处理。只需一个数据集时在模式后附加 `cifar10` 或 `cifar100`。
+
+```bash
+# 先用每方 5 张训练图、100 张验证图检查流程
+CUDA_VISIBLE_DEVICES=0 bash s-vit/fot_transfer/run_vitlite_lp.sh smoke
+# 正式实验任选一种启动方式
+CUDA_VISIBLE_DEVICES=0 bash s-vit/fot_transfer/run_vitlite_lp.sh run
+CUDA_VISIBLE_DEVICES=0,1 bash s-vit/fot_transfer/run_vitlite_lp.sh run
+VITLITE_DEVICE=cpu bash s-vit/fot_transfer/run_vitlite_lp.sh run
+# 查询两组正式结果
+bash s-vit/fot_transfer/run_vitlite_lp.sh status
+```
+
+默认输出为 `~/home/tmp/vitlite-cifar-lp-v1/`，可用 `VITLITE_LP_OUT` 覆盖。日志位于 `logs/`，各数据集的 `smoke/` 与 `train/` 分别存放短测、正式结果。中断后重用相同命令，已完成的特征分片和分类头轮次可复用。若显存紧张，首次运行时设置 `VITLITE_EVAL_BATCH=4` 可减小特征提取批量。明文缓存含特征和标签，验证范围记录仅用于数值诊断。
+
 ## 数据与可比性
 
 - 输入官方 CIFAR-10 Python 归档（`cifar-10-python.tar.gz`），验证标准 MD5 `c58f30108f718f92721af3b95e74349a`。加载器在校验后用 Python pickle 读取固定成员，并不解压路径；**只应使用可信来源的官方归档**。MD5 用于检测意外损坏，不是抗攻击的真实性证明。报告另记录归档 SHA-256。
