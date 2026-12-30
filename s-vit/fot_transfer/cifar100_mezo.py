@@ -95,8 +95,8 @@ def validate(spec, ops, val, cfg):
 
 @torch.no_grad()
 def train_seed(root, report, spec, base, data, seed):
-    cfg, target = report['config'], report['target']
-    device, bs = cfg['device'], cfg['batch_size']
+    cfg = report['config']
+    bs = cfg['batch_size']
     checkpoint, rows, params = restore_seed(root, report, base, seed)
     ops = OriginalOps(params)
     sampler = Directions('mezo', seed, 1, 1)
@@ -112,6 +112,17 @@ def train_seed(root, report, spec, base, data, seed):
         write_json(root/'report.json', report)
         emit('step_evaluation', arm=cfg['arm'], **row)
 
+    def advance(step, x, y):
+        return update(spec, ops, x, y, zero, sampler, step, cfg['sigma'], cfg['lr'])
+
+    train_steps(root, report, data, seed, rows, advance, record)
+
+
+@torch.no_grad()
+def train_steps(root, report, data, seed, rows, advance, record):
+    """Use identical batches, normalization, budgets and evaluation points for original and G2."""
+    cfg, target = report['config'], report['target']
+    device, bs = cfg['device'], cfg['batch_size']
     if not rows:
         record(0)
     completed = rows[-1]['step']
@@ -125,10 +136,9 @@ def train_seed(root, report, spec, base, data, seed):
     for step, (owner, pixels, labels) in enumerate(batches, completed+1):
         x = pixels.to(device, non_blocking=True).permute(0, 3, 1, 2).contiguous().float()
         x.div_(255.).sub_(.5).div_(.5)
-        plus, minus, c = update(spec, ops, x, labels.to(device), zero, sampler, step,
-                                cfg['sigma'], cfg['lr'])
+        plus, minus, c = advance(step, x, labels.to(device))
         if step == completed+1 or step % 100 == 0:
-            progress = dict(step=step, owner=owner, queries=2*step, train_samples=bs*step,
+            progress = dict(seed=seed, step=step, owner=owner, queries=2*step, train_samples=bs*step,
                             plus=plus, minus=minus, coefficient=c,
                             seconds_per_step=round((time.monotonic()-started)/(step-completed), 4))
             if device == 'cuda':

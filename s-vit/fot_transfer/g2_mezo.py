@@ -164,15 +164,30 @@ def run_experiment(root, spec, base, data, cfg, target, seeds, final_status, *, 
             report = json.loads(path.read_text())
         if report['config'] != cfg:
             raise ValueError(f'Incompatible MeZO run at {path}. Use a separate output directory.')
-        if report.get('target', 0) > target or (
-                report.get('target') == target and report.get('status') in ('completed', 'pilot_only')):
+        # A confirmation may add seeds without increasing the per-seed step budget.
+        # Never downgrade an ongoing confirmation when a shorter command is repeated.
+        previous = report.get('seeds', [])
+        seeds = list(seeds)
+        if report.get('target', 0) > target:
             return report
-        report.update(status='running', target=target, seeds=list(seeds))
+        if len(previous) > len(seeds) and previous[:len(seeds)] == seeds:
+            if report['target'] != target:
+                raise ValueError('Cannot increase the step budget while removing seeds')
+            return report
+        if previous != seeds[:len(previous)]:
+            raise ValueError('Incompatible MeZO seed order')
+        if (report.get('target') == target and previous == seeds
+                and report.get('status') in ('completed', 'pilot_only')):
+            return report
+        report.update(status='running', target=target, seeds=seeds)
         report.pop('error', None)
         report.pop('progress', None)
         write_json(path, report)
         try:
             for seed in seeds:
+                rows = report['runs'].get(str(seed))
+                if rows and rows[-1]['step'] == target:
+                    continue
                 (trainer or train_seed)(root, report, spec, base, data, seed)
         except (Exception, KeyboardInterrupt) as exc:
             report.update(status='interrupted' if isinstance(exc, KeyboardInterrupt) else 'failed',

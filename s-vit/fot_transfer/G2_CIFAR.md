@@ -37,6 +37,37 @@ bash s-vit/fot_transfer/run_cifar100_mezo.sh status ref4
 
 同一步数对应相同的训练批前向次数，单张图像的前向总次数则为累计样本数的两倍，均排除验证。另可按相同样本数比较，A/B/C 分别在 5,000/2,500/1,250 步达到 32 万张次，在 20,000/10,000/5,000 步达到 128 万张次。报告以指定步数的验证 Top-1 和 CE 为准。
 
+## CIFAR-100 G2 ViT-B/16 大批量 MeZO
+
+四组均使用 ImageNet 特征蒸馏学生的 G2 转换结果。100 类分类头的权重和偏置从零开始，同其余可训练参数一起用 MeZO 更新。每步在同一批 256 张增强图像上用同一高斯方向做正负两次前向，σ 固定为 0.001，分类头与其余可训练参数共用学习率。全程关闭自动微分，无一阶更新。
+
+| 组别 | 方法 | 学习率 | 分类头以外更新的参数 | 原始 ViT 对照组 |
+| --- | --- | ---: | --- | --- |
+| A | ZO-SFT | 1e-5 | 整个 G2 骨干 | C |
+| B | ZO-SFT | 1e-4 | 整个 G2 骨干 | D |
+| C | ZO-PT | 1e-4 | 3 个浅层提示 token | — |
+| D | ZO-LoRA | 1e-4 | 各层 Q、V 的低秩矩阵，秩和 α 均为 4 | — |
+
+ZO-SFT 沿用 G2 的残差和前馈层尺度修正。ZO-PT 在缩放前的坐标中以标准差 0.05 初始化提示。ZO-LoRA 随机初始化 A 矩阵，B 矩阵初始为零。数据划分、样本顺序、随机裁剪、验证节点和计数方式与上一节共用。每个种子跑满 20,000 步共处理 512 万训练样本次，执行 40,000 次训练批前向。旧 BS=4 五轮结果只处理 20 万样本次，初始化和增强也有差异，不能将精度差异单独归因于批大小。
+
+在服务器仓库根目录执行。默认使用 GPU 0，指定多张卡时按组分配，卡数不足时依次排队。
+
+```bash
+# 两步自检，GPU 使用 BS=256，CPU 使用 BS=2，均取 100 张验证图
+CUDA_VISIBLE_DEVICES=0,1,2,3 bash s-vit/fot_transfer/run_g2_cifar100_mezo.sh smoke
+# 首个种子 20261107，先跑至 5,000 步
+CUDA_VISIBLE_DEVICES=0,1,2,3 bash s-vit/fot_transfer/run_g2_cifar100_mezo.sh pilot
+bash s-vit/fot_transfer/run_g2_cifar100_mezo.sh status
+# 从最近的检查点继续至 20,000 步
+CUDA_VISIBLE_DEVICES=0,1,2,3 bash s-vit/fot_transfer/run_g2_cifar100_mezo.sh run
+# 示例，若选中 A、C、D，补齐三个种子。confirm 需要显式给出组名
+CUDA_VISIBLE_DEVICES=0,1,2 bash s-vit/fot_transfer/run_g2_cifar100_mezo.sh confirm A C D
+```
+
+`confirm` 保留首个种子的结果，补跑 20261108、20261109，缺少的步数也会补齐。各组分别统计 5,000 张验证图上的 Top-1 均值和样本标准差。检查 `status` 中的种子数、已保存步数和验证越界记录。初始越界也会单独列出，便于区分训练前后的变化。明文验证越界不代表训练程序中断。
+
+默认从 `$HATTN_IN_OUT/train-feature/` 读取学生模型，未设置时使用 `~/home/tmp/hattn-b16-imagenet-subset-36-v1/train-feature/`。输出默认在 `~/home/tmp/g2-vitb16-cifar100-mezo-v1/`，可用 `G2_CIFAR100_MEZO_OUT` 修改。日志位于 `logs/<组别>-<模式>.log`。自检存入 `smoke/`，`status` 只读取 `train/<组别>/report.json`。每 100 步写入进度，每 1,000 步和额外验证节点保存检查点。中断后重用同一命令即可。
+
 ## CIFAR-100 六组微调
 
 复用 LP 的 CIFAR-100 细标签划分，重新随机初始化 100 类分类头。每轮使用三方合计 40,000 张训练图，BS=4，各方保留尾批，共 10,002 步。验证集 5,000 张，另外 5,000 张公开图不参与训练，官方测试集保持关闭。已有的 LP 结果单独保留。

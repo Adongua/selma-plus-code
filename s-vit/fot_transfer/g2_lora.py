@@ -23,21 +23,22 @@ from .vit21k_original import OriginalOps
 
 MEZO_FORMAT = 'g2_mezo_lora_v1'
 MEZO_PT_FORMAT = 'g2_mezo_pt_v1'
+MEZO_SFT_FORMAT = 'g2_mezo_sft_v1'
 SFT_FORMAT = 'g2_sft_adamw_v1'
 PT_FORMAT = 'g2_pt_adamw_v1'
 FORMATS = {'lora': 'g2_lora_v1', 'mezo-lora': MEZO_FORMAT,
            'lora-adamw': 'g2_lora_adamw_v1', 'sft': SFT_FORMAT, 'pt': PT_FORMAT,
            'mezo-pt': MEZO_PT_FORMAT}
 ORIGINAL_FORMATS = {name: FORMATS[name].replace('g2_', 'original_') for name in ('sft', 'pt', 'lora-adamw')}
-SFT = (SFT_FORMAT, ORIGINAL_FORMATS['sft'])
+SFT = (SFT_FORMAT, ORIGINAL_FORMATS['sft'], MEZO_SFT_FORMAT)
 PROMPTS = (PT_FORMAT, MEZO_PT_FORMAT, ORIGINAL_FORMATS['pt'])
-ZERO_ORDER = (MEZO_FORMAT, MEZO_PT_FORMAT)
+ZERO_ORDER = (MEZO_FORMAT, MEZO_PT_FORMAT, MEZO_SFT_FORMAT)
 
 
 def initialize_trainable(spec, cfg, seed, base=None):
     device = cfg['device']
-    states = initialize(spec, dict(head_std=.001, tokens=3, prompt_std=cfg.get('prompt_std', 0.)),
-                        seed, device)
+    init = dict(head_std=cfg.get('head_std', .001), tokens=3, prompt_std=cfg.get('prompt_std', 0.))
+    states = initialize(spec, init, seed, device)
     head = states['fozo_head']
     trainable = {'head.'+k: nn.Parameter(v) for k, v in head.items()}
     if cfg.get('format') in SFT:
