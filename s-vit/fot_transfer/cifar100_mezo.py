@@ -31,7 +31,7 @@ MILESTONES = (0, 500, 1000, 1250, 2000, 2500, 5000, 10000, 15000, 20000)
 
 
 def crop(image, rng):
-    """RandomResizedCrop for a square CIFAR image, matching the ViT recipe without torchvision."""
+    """RandomResizedCrop for square RGB images, matching the ViT recipe without torchvision."""
     side = image.shape[-1]
     for _ in range(10):
         area = side * side * rng.uniform(.05, 1.)
@@ -76,7 +76,7 @@ class TrainBatches:
         batch = np.empty((len(ids), 224, 224, 3), dtype=np.uint8)
         for i, image_id in enumerate(ids):
             rng = random.Random(f'{self.seed}:crop:{owner}:{start+i}')
-            batch[i] = crop(party.images[image_id], rng)
+            batch[i] = crop(party.raw_image(image_id), rng)
         return owner, torch.from_numpy(batch), torch.as_tensor(party.labels[ids], dtype=torch.long)
 
 

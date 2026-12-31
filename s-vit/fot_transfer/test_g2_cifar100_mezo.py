@@ -5,9 +5,12 @@ import json
 import math
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
+import numpy as np
+from PIL import Image
 import torch
 
 from hattention.vit21k import StudentOps
@@ -16,6 +19,7 @@ from . import g2_cifar, g2_cifar100_mezo as study
 from .cifar100_mezo import TrainBatches
 from .full_zo import update
 from .test_cifar100_mezo import parties
+from .tiny_imagenet import TinyImages
 
 
 @patch.dict(g2_cifar.SCALES, {0: .75}, clear=True)
@@ -57,6 +61,60 @@ class G2MezoStudyTests(unittest.TestCase):
             if arm == 'D':
                 self.assertEqual((cfg['rank'], cfg['alpha']), (4, 4))
                 self.assertTrue(all(not torch.count_nonzero(params[k]) for k in lora if k.endswith('.B')))
+
+    def test_tiny_jpeg_batches_and_resume(self):
+        self.spec['classes'] = 200
+        self.base['head.weight'] = torch.zeros(200, self.spec['dim'])
+        self.base['head.bias'] = torch.zeros(200)
+        images = []
+        for i in range(15):
+            buf = io.BytesIO()
+            image = Image.new('L', (64, 64), 90) if i == 0 else Image.new('RGB', (64, 64), (i, 90, 128))
+            image.save(buf, 'JPEG')
+            images.append(buf.getvalue())
+        archive = {'train': (images, np.arange(199, 184, -1))}
+        self.data = {f'party-{i}': TinyImages(archive, 'train', range(i, 15, 3), 224) for i in range(3)}
+        self.data['val'] = self.data['party-0']
+        _, pixels, labels = TrainBatches(self.data, self.seed, 5)[0]
+        self.assertEqual(sorted(labels.tolist()), [187, 190, 193, 196, 199])
+        self.assertEqual(pixels.shape, (5, 224, 224, 3))
+        self.assertTrue(torch.all(pixels[labels == 199] == 90))
+        for arm in ('A', 'C', 'D'):
+            cfg = dict(study.config(arm, self.meta, 'cpu', 'tiny-imagenet'), batch_size=3)
+            with self.subTest(arm=arm), TemporaryDirectory() as tmp, redirect_stdout(io.StringIO()):
+                root = Path(tmp)
+                self.train(root, cfg, 2)
+                rows = self.train(root, cfg, 4)['runs'][str(self.seed)]
+                direct = self.train(root/'direct', cfg, 4)['runs'][str(self.seed)]
+                self.assertAlmostEqual(rows[0]['loss'], math.log(200))
+                self.assertEqual(rows[-1], direct[-1])
+                self.assertEqual((rows[-1]['queries'], rows[-1]['image_forwards']), (8, 24))
+                self.assertTrue(all(d > 0 for d in rows[-1]['delta_l2'].values()))
+
+    def test_tiny_budget_and_report_isolation(self):
+        data = {f'party-{i}': range(n) for i, n in enumerate((26667, 26667, 26666))}
+        data['val'] = range(10000)
+        spec = dict(self.spec, classes=200)
+        base = dict(self.base)
+        base['head.weight'] = torch.zeros(200, spec['dim'])
+        base['head.bias'] = torch.zeros(200)
+        with TemporaryDirectory() as tmp, redirect_stdout(io.StringIO()) as out, patch(
+                'fot_transfer.tiny_imagenet.prepare_tiny', return_value=(spec, base, data, self.meta)
+                ) as prepare, patch.object(study, 'train_seed'):
+            args = SimpleNamespace(output=Path(tmp), stage='run', arm='C', dataset='tiny-imagenet', device='cpu')
+            study.run(args)
+            prepare.assert_called_once_with(args, False)
+            result = json.loads((args.output/'train/C/report.json').read_text())
+            self.assertEqual((result['target'], result['seeds']), (20000, [20261107]))
+            self.assertEqual(result['config']['batch_size'], 256)
+            self.assertNotEqual(result['config']['study'], study.STUDY)
+            args.stage = 'status'
+            study.run(args)
+            self.assertIn('Tiny-ImageNet ZO-PT', out.getvalue())
+            args.dataset = 'cifar100'
+            with self.assertRaisesRegex(ValueError, 'Unexpected G2 MeZO report'):
+                study.run(args)
+            prepare.assert_called_once()
 
     def test_matches_full_scaled_g2_update(self):
         cfg = dict(study.config('A', self.meta, 'cpu'), batch_size=3)

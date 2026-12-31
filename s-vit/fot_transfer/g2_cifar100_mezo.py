@@ -1,4 +1,4 @@
-"""Large-batch CIFAR-100 MeZO on G2 ViT-B/16, including the zero-initialized head."""
+"""Large-batch G2 ViT-B/16 MeZO on CIFAR-100 and Tiny-ImageNet-200."""
 import argparse
 import json
 from pathlib import Path
@@ -19,14 +19,16 @@ from .g2_mezo import restore_seed, run_experiment
 
 
 STUDY = 'g2_cifar100_mezo_v1'
+STUDIES = {'cifar100': STUDY, 'tiny-imagenet': 'g2_tiny_imagenet_mezo_v1'}
+NAMES = {STUDY: 'CIFAR-100', STUDIES['tiny-imagenet']: 'Tiny-ImageNet'}
 STEPS = dict(ORIGINAL_STEPS, confirm=ORIGINAL_STEPS['run'])
 ARMS = {'A': ('ZO-SFT', 1e-5), 'B': ('ZO-SFT', 1e-4),
         'C': ('ZO-PT', 1e-4), 'D': ('ZO-LoRA', 1e-4)}
 
 
-def config(arm, meta, device):
+def config(arm, meta, device, dataset='cifar100'):
     method, lr = ARMS[arm]
-    cfg = dict(study=STUDY, arm=arm, method=method, meta=meta, device=device,
+    cfg = dict(study=STUDIES[dataset], arm=arm, method=method, meta=meta, device=device,
                batch_size=2 if meta['smoke'] and device == 'cpu' else 256, eval_batch=64,
                sigma=.001, lr=lr, head_lr=lr, head_std=0., head_init='zeros',
                augmentation='RandomResizedCrop(224,scale=(.05,1),ratio=(3/4,4/3))',
@@ -61,6 +63,9 @@ def train_seed(root, report, spec, base, data, seed):
 
     def record(step):
         score = g2_lora.evaluate(spec, base, params, data['val'], cfg)
+        if cfg['device'] == 'cuda':
+            report['peak_allocated_mib'] = max(report.get('peak_allocated_mib', 0),
+                                               round(torch.cuda.max_memory_allocated()/2**20, 1))
         delta = delta_norms(params, initial)
         if cfg['group'] != 'backbone':
             delta[cfg['group']] = delta.pop('backbone')
@@ -78,9 +83,11 @@ def train_seed(root, report, spec, base, data, seed):
 
 def summary(report):
     cfg = report['config']
-    print(f"{cfg['arm']} | G2 ViT-B/16 CIFAR-100 {cfg['method']} | {report['status']} "
+    print(f"{cfg['arm']} | G2 ViT-B/16 {NAMES[cfg['study']]} {cfg['method']} | {report['status']} "
           f"| BS={cfg['batch_size']} | lr={cfg['lr']:g} | σ={cfg['sigma']:g} "
           f"| 目标 {report['target']} 步 | 种子 {report['seeds']}")
+    if 'peak_allocated_mib' in report:
+        print(f"PyTorch 峰值已分配显存 {report['peak_allocated_mib']} MiB")
     for key in ('error', 'progress'):
         if key in report:
             print(key, report[key])
@@ -115,26 +122,34 @@ def run(a):
             print(f'{a.arm} 尚无正式报告 {path}')
             return
         report = json.loads(path.read_text())
-        if report['config'].get('study') != STUDY or report['config']['arm'] != a.arm:
+        if report['config'].get('study') != STUDIES[a.dataset] or report['config']['arm'] != a.arm:
             raise ValueError(f'Unexpected G2 MeZO report {path}')
         summary(report)
         return
 
     torch.set_float32_matmul_precision('highest')
     torch.backends.cudnn.allow_tf32 = False
-    spec, params, data, meta = prepare(a, smoke, dataset='cifar100')
+    if a.dataset == 'tiny-imagenet':
+        from .tiny_imagenet import prepare_tiny
+        spec, params, data, meta = prepare_tiny(a, smoke)
+        classes, expected = 200, [26667, 26667, 26666, 200 if smoke else 10000]
+    else:
+        spec, params, data, meta = prepare(a, smoke, dataset='cifar100')
+        classes, expected = 100, [13334, 13333, 13333, 100 if smoke else 5000]
+    if spec['classes'] != classes:
+        raise ValueError(f'Expected {classes} classes for {a.dataset}')
     if any(torch.count_nonzero(params['head.'+k]) for k in ('weight', 'bias')):
         raise ValueError('Expected a zero-initialized classifier')
     sizes = [len(data[f'party-{i}']) for i in range(3)]
-    if sizes != [13334, 13333, 13333] or len(data['val']) != (100 if smoke else 5000):
-        raise ValueError('Unexpected CIFAR-100 split')
+    if sizes + [len(data['val'])] != expected:
+        raise ValueError(f'Unexpected {a.dataset} split')
     base = {k: v.to(device=a.device, dtype=torch.float32) for k, v in params.items()}
     del params
-    cfg = config(a.arm, meta, a.device)
+    cfg = config(a.arm, meta, a.device, a.dataset)
     cfg['train_sizes'] = sizes
     cfg['parameters'] = sum(v.numel() for v in initial_params(spec, base, cfg, SEEDS[0]).values())
     seeds = SEEDS if a.stage == 'confirm' else SEEDS[:1]
-    emit('start', arm=a.arm, method=cfg['method'], steps=STEPS[a.stage], seeds=seeds,
+    emit('start', dataset=a.dataset, arm=a.arm, method=cfg['method'], steps=STEPS[a.stage], seeds=seeds,
          batch_size=cfg['batch_size'], lr=cfg['lr'], parameters=cfg['parameters'], path=str(root))
     status = {'smoke': 'smoke_only', 'pilot': 'pilot_only'}.get(a.stage, 'completed')
     report = run_experiment(root, spec, base, data, cfg, STEPS[a.stage], seeds, status,
@@ -146,6 +161,7 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('stage', choices=[*STEPS, 'status'])
     parser.add_argument('arm', choices=ARMS)
+    parser.add_argument('--dataset', choices=STUDIES, default='cifar100')
     for key in ('archive', 'splits', 'student', 'output'):
         parser.add_argument('--'+key, type=Path, required=True)
     parser.add_argument('--device', choices=('cpu', 'cuda'), default='cuda')

@@ -12,9 +12,8 @@ from PIL import Image
 import torch
 
 from hattention.validate_teacher import WNID
-from .data import CifarData, balanced_subset, digest, make_splits
-from .g2_cifar import load_source
-from .vit21k_probe import transform
+from .data import balanced_subset, digest, make_splits
+from .g2_cifar import Images, load_source
 
 # Ordered (relative path, JPEG digest) pairs from the original Tiny-ImageNet ZIP.
 TRAIN_SHA256 = 'f28553c49eb65700b727dcd80cf15c50051f1c6bc67246cf8dd2dbfc44cd5d46'
@@ -65,14 +64,12 @@ def prepare_data(path, splits):
     return {'train': (images, labels)}, manifest
 
 
-class TinyImages(CifarData):
-    def sample(self, i):
-        idx = self.indices[i]
+class TinyImages(Images):
+    def raw_image(self, idx):
         with Image.open(BytesIO(self.images[idx])) as image:
             if image.size != (64, 64):
                 raise ValueError(f'Unexpected Tiny-ImageNet image dimensions at index {idx}')
-            rgb = np.asarray(image.convert('RGB')).transpose(2, 0, 1)
-        return transform(rgb), int(self.labels[idx])
+            return np.asarray(image.convert('RGB')).transpose(2, 0, 1)
 
 
 def prepare_tiny(args, smoke, *, original_checkpoint=None):

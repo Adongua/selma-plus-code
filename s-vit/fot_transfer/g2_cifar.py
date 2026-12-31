@@ -25,9 +25,13 @@ from .vit21k_probe import CHECKPOINT_SHA256, transform
 
 
 class Images(CifarData):
+    def raw_image(self, index):
+        """RGB uint8 in CHW order, before either random cropping or validation resize."""
+        return self.images[index]
+
     def sample(self, i):
         index = self.indices[i]
-        return transform(self.images[index]), int(self.labels[index])
+        return transform(self.raw_image(index)), int(self.labels[index])
 
 
 def load_source(path, smoke, *, classes=10):
