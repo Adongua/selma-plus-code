@@ -175,3 +175,104 @@ class ViTLiteMeZOTests(unittest.TestCase):
                 study.lr_summary(report, 'zo-sft', Path(tmp))
             self.assertIn('跳过配对', out.getvalue())
             self.assertNotIn('同种子差', out.getvalue())
+
+    def test_confirmation_reuses_two_epochs_and_matches_direct_training(self):
+        spec = dict(self.spec, classes=10)
+        self.assertEqual(study.SELECTED, ('B', 'D', 'F'))
+        for arm in study.SELECTED:
+            method, _ = study.LR_ARMS[arm]
+            self.assertEqual(study.schedule('confirm', 10002, arm), (50010, study.SEEDS, 'completed'))
+            cfg = self.config(method, sizes=(5, 5, 5), arm=arm)
+            with self.subTest(arm=arm), TemporaryDirectory() as tmp, redirect_stdout(StringIO()):
+                root = Path(tmp)/'cifar10'
+                sweep, dest = root/'train'/arm, root/'confirm'/arm
+
+                def train(path, stage, trainer=g2_lora.train_seed):
+                    budget = study.schedule(stage, cfg['steps_per_epoch'], arm)
+                    return study.run_experiment(path, spec, self.base, self.data, cfg, *budget,
+                                                trainer=trainer)
+
+                train(sweep, 'run')
+                files = {p: p.read_bytes() for p in sweep.iterdir()}
+                with patch.object(g2_lora, 'mezo_step', wraps=g2_lora.mezo_step) as updates:
+                    resumed = train(dest, 'confirm', study.train_confirmation_seed)
+                self.assertEqual([call.args[5] for call in updates.call_args_list],
+                                 [*range(13, 31), *range(1, 31), *range(1, 31)])
+                self.assertEqual({p: p.read_bytes() for p in sweep.iterdir()}, files)
+                direct = root/'direct'
+                self.assertEqual(resumed, train(direct, 'confirm'))
+                for seed in study.SEEDS:
+                    states = [torch.load(path/f'{seed}.pt', weights_only=True)
+                              for path in (dest, direct)]
+                    torch.testing.assert_close(states[0]['trainable'], states[1]['trainable'],
+                                               atol=0, rtol=0)
+                with patch.object(g2_lora, 'mezo_step', side_effect=AssertionError):
+                    self.assertEqual(resumed, train(dest, 'confirm', study.train_confirmation_seed))
+                with redirect_stdout(StringIO()) as out:
+                    study.run(SimpleNamespace(output=Path(tmp), dataset='cifar10', method=method,
+                                              stage='confirm-status', arm=arm, reference=None))
+                self.assertIn('第 5 轮 | n=3', out.getvalue())
+                self.assertIn('未参与选参', out.getvalue())
+
+    def test_confirmation_rejects_mismatched_sweep_and_resumes_its_own_checkpoint(self):
+        cfg = self.config('zo-sft', sizes=(5, 5, 5), arm='B')
+        spec = dict(self.spec, classes=10)
+        with TemporaryDirectory() as tmp, redirect_stdout(StringIO()):
+            sweep, dest = Path(tmp)/'train/B', Path(tmp)/'confirm/B'
+            pilot = study.run_experiment(sweep, spec, self.base, self.data, cfg, 12,
+                                         [self.seed], 'completed', trainer=g2_lora.train_seed)
+
+            def confirm():
+                return study.run_experiment(dest, spec, self.base, self.data, cfg, 30, study.SEEDS,
+                                            'completed', trainer=study.train_confirmation_seed)
+
+            path = sweep/'report.json'
+            path.write_text(json.dumps(dict(pilot, status='running')))
+            with self.assertRaisesRegex(ValueError, 'completed two-epoch'):
+                confirm()
+            path.write_text(json.dumps(dict(pilot, config=dict(cfg, lr=1e-5))))
+            with self.assertRaisesRegex(ValueError, 'matching'):
+                confirm()
+            rows = pilot['runs'][str(self.seed)]
+            path.write_text(json.dumps(dict(pilot, runs={str(self.seed): rows[1:]})))
+            with self.assertRaisesRegex(ValueError, 'Checkpoint differs'):
+                confirm()
+            self.assertFalse((dest/f'{self.seed}.pt').exists())
+            path.write_text(json.dumps(pilot))
+            step_fn = g2_lora.mezo_step
+
+            def interrupt(*args):
+                if args[5] == 15:
+                    raise KeyboardInterrupt
+                return step_fn(*args)
+
+            with patch.object(g2_lora, 'mezo_step', side_effect=interrupt):
+                with self.assertRaises(KeyboardInterrupt):
+                    confirm()
+            self.assertEqual(json.loads((dest/'report.json').read_text())['status'], 'interrupted')
+            sweep.rename(Path(tmp)/'archived')
+            with patch.object(g2_lora, 'mezo_step', wraps=step_fn) as updates:
+                self.assertEqual(confirm()['status'], 'completed')
+            self.assertEqual(updates.call_args_list[0].args[5], 15)
+
+    def test_confirmation_reports_sample_std_and_held_out_seed_mean(self):
+        cfg = self.config('zo-pt', arm='D')
+        runs = {str(seed): [dict(step=50010, top1=acc, loss=1., failures=[], new_failures=[],
+                                 prompt_delta_l2=2., head_delta_l2=1.)]
+                for seed, acc in zip(study.SEEDS, (.5, .6, .7))}
+        report = dict(config=cfg, status='completed', target=50010, seeds=list(study.SEEDS), runs=runs)
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp)/'zo-pt'/'report.json'
+            path.parent.mkdir()
+            old = {key: [dict(step=50010, top1=.4)] for key in runs}
+            path.write_text(json.dumps(dict(config=self.config('zo-pt'), runs=old)))
+            with redirect_stdout(StringIO()) as out:
+                study.confirmation_summary(report, 'zo-pt', Path(tmp))
+            self.assertIn('Top-1 60.00% ± 10.00%', out.getvalue())
+            self.assertIn('平均 Top-1 65.00%', out.getvalue())
+            self.assertIn('较原学习率 +20.00 pp', out.getvalue())
+            runs.pop(str(study.SEEDS[-1]))
+            with redirect_stdout(StringIO()) as out:
+                study.confirmation_summary(dict(report, status='running'), 'zo-pt', Path(tmp))
+            self.assertIn('第 5 轮 | n=2', out.getvalue())
+            self.assertNotIn('未参与选参', out.getvalue())

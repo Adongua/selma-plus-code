@@ -1,5 +1,5 @@
 # Sourced by the CIFAR launchers. command_for fills cmd for a single method.
-if [[ $mode == status ]]; then
+if [[ $mode == status || $mode == confirm-status ]]; then
     for method in "${queue[@]}"; do
         echo "========== $method =========="
         command_for "$method"
