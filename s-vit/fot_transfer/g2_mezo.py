@@ -21,7 +21,8 @@ from .grid_fot import training_stream
 
 
 def evaluation_due(step, target, cfg):
-    return (step in (400, 1200, 4800, target) or step % cfg['steps_per_epoch'] == 0
+    return (step == target or step in cfg.get('eval_steps', (400, 1200, 4800))
+            or ('steps_per_epoch' in cfg and step % cfg['steps_per_epoch'] == 0)
             or ('eval_interval' in cfg and step % cfg['eval_interval'] == 0))
 
 

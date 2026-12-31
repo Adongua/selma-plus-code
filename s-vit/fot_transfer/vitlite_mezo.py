@@ -26,23 +26,28 @@ def default_rates(method):
     return (1e-5, 1e-4) if method == 'zo-sft' else (1e-4, 1e-3)
 
 
-def config(args, meta, sizes):
+def base_config(args, meta, sizes, batch_size):
     method = args.method
     lr, sigma = default_rates(method)
     cfg = dict(format=g2_lora.VITLITE_FORMATS[method], dataset=args.dataset,
                meta=dict(meta, smoke=args.stage == 'smoke'), device=args.device,
-               batch_size=4, eval_batch=args.eval_batch, train_sizes=sizes,
-               steps_per_epoch=sum(math.ceil(n/4) for n in sizes),
+               batch_size=batch_size, eval_batch=args.eval_batch, train_sizes=sizes,
                head_std=.001, lr=lr, head_lr=lr, sigma=sigma,
                public_head_used=False, official_test_read=False)
     if method == 'zo-pt':
         cfg.update(tokens=3, prompt_std=.05)
     elif method == 'zo-lora':
         cfg.update(rank=4, alpha=4.)
+    return cfg
+
+
+def config(args, meta, sizes):
+    cfg = base_config(args, meta, sizes, 4)
+    cfg['steps_per_epoch'] = sum(math.ceil(n/4) for n in sizes)
     if getattr(args, 'arm', None):
         arm_method, lr = LR_ARMS[args.arm]
-        if arm_method != method or (args.dataset == 'cifar100' and args.arm not in SELECTED):
-            raise ValueError(f'Unexpected arm {args.arm} for {args.dataset} {method}')
+        if arm_method != args.method or (args.dataset == 'cifar100' and args.arm not in SELECTED):
+            raise ValueError(f'Unexpected arm {args.arm} for {args.dataset} {args.method}')
         # 10,002 = 6 * 1,667, so validation windows end exactly on epoch boundaries.
         cfg.update(arm=args.arm, lr=lr, head_lr=lr, eval_interval=cfg['steps_per_epoch']//6)
     return cfg

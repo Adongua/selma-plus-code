@@ -46,7 +46,7 @@ def crop(image, rng):
     return np.asarray(rgb.resize((224, 224), Image.Resampling.BILINEAR))
 
 
-class TrainBatches:
+class FullBatchOrder:
     """Index batches by absolute step so prefetch and restart never change the sampled views."""
     def __init__(self, data, seed, batch_size):
         self.parties = [data[f'party-{i}'] for i in range(3)]
@@ -54,7 +54,7 @@ class TrainBatches:
         self.batch_size = batch_size
         self.orders = {}
 
-    def indices(self, index):
+    def positions(self, index):
         owner, bs = index % 3, self.batch_size
         party = self.parties[owner]
         start = (index // 3) * bs
@@ -67,7 +67,14 @@ class TrainBatches:
                 self.orders[owner] = epoch, torch.randperm(len(party), generator=gen).tolist()
             order = self.orders[owner][1]
             ids.extend(order[offset:offset+bs-len(ids)])
-        return owner, start, [party.indices[i] for i in ids]
+        return owner, start, ids
+
+
+class TrainBatches(FullBatchOrder):
+    def indices(self, index):
+        owner, start, positions = self.positions(index)
+        party = self.parties[owner]
+        return owner, start, [party.indices[i] for i in positions]
 
     def __getitem__(self, index):
         owner, start, ids = self.indices(index)

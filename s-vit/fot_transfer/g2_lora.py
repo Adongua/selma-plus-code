@@ -208,7 +208,7 @@ def record_stability(row, rows, coefficients, trainable, initial_lora):
         row['coefficient'] = stats
 
 
-def train_seed(root, report, spec, base, data, seed):
+def train_seed(root, report, spec, base, data, seed, *, stream_factory=None):
     cfg, target = report['config'], report['target']
     trainable = initialize_trainable(spec, cfg, seed, base)
     report['trainable_parameters'] = sum(v.numel() for v in trainable.values())
@@ -246,7 +246,10 @@ def train_seed(root, report, spec, base, data, seed):
         ops = make_ops(base, trainable, cfg)
     completed = rows[-1]['step'] if rows else 0
     samples = rows[-1]['train_samples'] if rows else 0
-    stream = training_stream(data, SimpleNamespace(batch_size=cfg['batch_size']), seed, completed)
+    if stream_factory is None:
+        stream = training_stream(data, SimpleNamespace(batch_size=cfg['batch_size']), seed, completed)
+    else:
+        stream = stream_factory(data, cfg, seed, completed, target)
     for step in range(completed+1 if rows else 0, target+1):
         if step:
             epoch, owner, x, y = next(stream)

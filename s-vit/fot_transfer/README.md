@@ -117,6 +117,32 @@ bash "$script" confirm-status cifar100
 
 可在 `cifar100` 后追加组别，例如 `run cifar100 D F`。按空闲卡号设置 `CUDA_VISIBLE_DEVICES`，卡数不足时自动排队。默认输出目录为 `~/home/tmp/vitlite-cifar100-mezo-lr-v1/`，可用 `VITLITE_CIFAR100_MEZO_LR_OUT` 指定。日志位于 `logs/`，预实验和五轮报告分别位于 `cifar100/train/<组别>/report.json` 与 `cifar100/confirm/<组别>/report.json`。中断后重复相同命令可从最近保存的验证点继续。
 
+### ViTLite 在 CIFAR-100 上的大批量 MeZO
+
+使用 `run_vitlite_cifar100_mezo.sh`，本节的 A–D 是大批量实验的独立组名。采用与 BS=4 相同的 ViTLite 学生权重、64×64 双三次缩放、归一化和 40,000 张训练图。分类头权重从标准差为 0.001 的零均值正态分布初始化，偏置初始化为零。分类头和其他可训练参数共同使用单方向双边差分。每步在同一批 256 张图像上正负各前向一次。每个分片沿用原来的打乱顺序，轮流取批，尾批从该分片的下一次排列补足。
+
+| 组别 | 方法 | 共同学习率 | 扰动尺度 | 对应的 BS=4 组别 |
+| --- | --- | ---: | ---: | --- |
+| A | ZO-SFT | 3e-6 | 1e-4 | B |
+| B | ZO-SFT | 1e-5 | 1e-4 | 无 |
+| C | ZO-PT | 3e-5 | 1e-3 | D |
+| D | ZO-LoRA | 3e-5 | 1e-3 | F |
+
+在服务器仓库根目录运行，按空闲卡号调整 `CUDA_VISIBLE_DEVICES`。每张卡同时运行一组，剩余任务自动排队。模式后可追加组名，例如 `pilot A C D`。
+
+```bash
+script=s-vit/fot_transfer/run_vitlite_cifar100_mezo.sh
+CUDA_VISIBLE_DEVICES=0,1,2,3 bash "$script" pilot
+bash "$script" status
+```
+
+- `smoke` 用单独的目录自检两步，验证时每类一张图。其余阶段使用 5,000 张内部验证图，不读取官方测试集。
+- `pilot` 使用种子 20261107，每组 5,000 步、1,280,000 张次、10,000 次训练批前向。完成状态为 `pilot_only`。
+- `status` 记录各验证点的 Top-1、CE、累计训练张次和批前向次数。若同一配置的 BS=4 预实验报告存在，另列种子 20261107 在约 40,000 和 80,000 张次时的对照。BS=256 下第 312、313 步分别是 79,872、80,128 张次。比较第 5,000 步与 BS=4 的两轮结果时，前者累计处理的样本量是后者的 16 倍。
+- `run` 从已保存的验证点继续至每组 20,000 步、5,120,000 张次。需要多种子复验时，`confirm A C D` 会为指定组补齐 20261107、20261108 和 20261109。已完成的种子自动跳过，查看结果仍用 `status`。
+
+默认输出目录为 `~/home/tmp/vitlite-cifar100-mezo-bs256-v1/`，可用 `VITLITE_CIFAR100_BATCH_OUT` 修改。日志位于 `logs/<组别>-<模式>.log`，报告位于 `train/<组别>/report.json`。中断后重复原命令即可。BS=4 报告仅用于读取对照，位置沿用 `VITLITE_CIFAR100_MEZO_LR_OUT`。
+
 ## 数据与可比性
 
 - 输入官方 CIFAR-10 Python 归档（`cifar-10-python.tar.gz`），验证标准 MD5 `c58f30108f718f92721af3b95e74349a`。加载器在校验后用 Python pickle 读取固定成员，并不解压路径；**只应使用可信来源的官方归档**。MD5 用于检测意外损坏，不是抗攻击的真实性证明。报告另记录归档 SHA-256。
