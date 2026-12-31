@@ -117,6 +117,54 @@ class ViTLiteMeZOTests(unittest.TestCase):
             checks = [i for i in range(target+1) if g2_lora.evaluation_due(i, target, cfg)]
             self.assertEqual(checks, sorted([*range(0, 20005, 1667), 400, 1200, 4800]))
 
+    def test_cifar100_selected_rates_and_budgets(self):
+        paths = [arg for name in ('checkpoint', 'mpcvit-root', 'fixed-student', 'archive', 'splits', 'output')
+                 for arg in ('--'+name, '.')]
+        for arm, method, lr, sigma in [('B', 'zo-sft', 3e-6, 1e-4), ('D', 'zo-pt', 3e-5, 1e-3),
+                                       ('F', 'zo-lora', 3e-5, 1e-3)]:
+            for stage, steps, seeds in [('run', 20004, study.SEEDS[:1]), ('confirm', 50010, study.SEEDS)]:
+                args = study.parse_args([stage, 'cifar100', '--arm', arm, *paths])
+                cfg = study.config(args, {}, [13334, 13333, 13333])
+                self.assertEqual((args.method, cfg['lr'], cfg['head_lr'], cfg['sigma']), (method, lr, lr, sigma))
+                self.assertEqual((cfg['dataset'], cfg['batch_size'], cfg['eval_interval']), ('cifar100', 4, 1667))
+                self.assertEqual(study.schedule(stage, cfg['steps_per_epoch'], arm), (steps, seeds, 'completed'))
+        for arm in 'ACE':
+            with patch('sys.stderr'), self.assertRaises(SystemExit):
+                study.parse_args(['run', 'cifar100', '--arm', arm, *paths])
+        self.assertEqual(study.parse_args(['run', 'cifar10', '--arm', 'A', *paths]).method, 'zo-sft')
+        self.assertIsNone(study.parse_args(['pilot', 'cifar100', 'zo-sft', *paths]).arm)
+
+    def test_cifar100_pilot_and_confirmation_with_last_class(self):
+        spec = dict(self.spec, classes=100)
+        for dataset in self.data.values():
+            dataset.y[-1] = 99
+        for arm in study.SELECTED:
+            method, _ = study.LR_ARMS[arm]
+            cfg = self.config(method, classes=100, sizes=(5, 5, 5), arm=arm)
+            with self.subTest(arm=arm), TemporaryDirectory() as tmp, redirect_stdout(StringIO()):
+                root = Path(tmp)/'cifar100'
+                args = SimpleNamespace(output=Path(tmp), dataset='cifar100', method=method,
+                                       stage='status', arm=arm, reference=None)
+                pilot = study.run_experiment(root/'train'/arm, spec, self.base, self.data, cfg,
+                                             *study.schedule('run', 6, arm), trainer=g2_lora.train_seed)
+                with redirect_stdout(StringIO()) as out:
+                    study.run(args)
+                self.assertIn(f'ViTLite CIFAR-100 {method}', out.getvalue())
+                self.assertIn('训练批前向 24', out.getvalue())
+                dest = root/'confirm'/arm
+                full = study.run_experiment(dest, spec, self.base, self.data, cfg,
+                                            *study.schedule('confirm', 6, arm), trainer=study.train_confirmation_seed)
+                rows = pilot['runs'][str(self.seed)]
+                self.assertEqual(full['runs'][str(self.seed)][:len(rows)], rows)
+                self.assertEqual(full, study.run_experiment(root/'direct', spec, self.base, self.data, cfg,
+                                                           30, study.SEEDS, 'completed', trainer=g2_lora.train_seed))
+                args.stage = 'confirm-status'
+                with redirect_stdout(StringIO()) as out:
+                    study.run(args)
+                self.assertIn(f'ViTLite CIFAR-100 {method}', out.getvalue())
+                self.assertIn('第 5 轮 | n=3', out.getvalue())
+                self.assertIn('未参与预实验', out.getvalue())
+
     def test_lr_resume_matches_uninterrupted_windows_and_displacement(self):
         spec = dict(self.spec, classes=10)
         for arm in 'ACE':

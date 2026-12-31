@@ -1,26 +1,35 @@
 #!/usr/bin/env bash
-# Two-epoch CIFAR-10 sweep and five-epoch confirmation of B, D and F.
+# Two-epoch CIFAR pilots and five-epoch confirmation of the selected rates.
 set -euo pipefail
 umask 077
 repo=$(cd "$(dirname "$0")/../.." && pwd)
 source "$repo/s-vit/fot_transfer/vitlite_cifar.sh"
-datasets=(cifar10)
-out="${VITLITE_MEZO_LR_OUT:-$base/tmp/vitlite-cifar10-mezo-lr-v1}"
-reference="${VITLITE_MEZO_OUT:-$base/tmp/vitlite-cifar-mezo-v1}/cifar10/train"
-
 usage() {
-    echo "Usage: bash $0 [smoke|run|status] [A B C D E F]" >&2
-    echo "       bash $0 [confirm|confirm-status] [B D F]" >&2
+    echo "Usage: bash $0 [smoke|run|status] [cifar10] [A B C D E F]" >&2
+    echo "       bash $0 [smoke|run|status] cifar100 [B D F]" >&2
+    echo "       bash $0 [confirm|confirm-status] [cifar10|cifar100] [B D F]" >&2
     exit 2
 }
 mode=${1:-status}
+if (( $# )); then shift; fi
+dataset=cifar10
+case "${1:-}" in
+    cifar10|cifar100) dataset=$1; shift ;;
+esac
+datasets=("$dataset")
+if [[ $dataset == cifar100 ]]; then
+    out="${VITLITE_CIFAR100_MEZO_LR_OUT:-$base/tmp/vitlite-cifar100-mezo-lr-v1}"
+    queue=(B D F)
+else
+    out="${VITLITE_MEZO_LR_OUT:-$base/tmp/vitlite-cifar10-mezo-lr-v1}"
+    queue=(A B C D E F)
+fi
 case "$mode" in
-    smoke|run|status) queue=(A B C D E F) ;;
+    smoke|run|status) ;;
     confirm|confirm-status) queue=(B D F) ;;
     *) usage ;;
 esac
-if (( $# > 1 )); then
-    shift
+if (( $# )); then
     allowed=" ${queue[*]} "
     queue=()
     seen=" "
@@ -32,6 +41,10 @@ if (( $# > 1 )); then
 fi
 
 command_for() {
-    vitlite_command cifar10 vitlite_mezo --arm "$1" --reference "$reference"
+    vitlite_command "$dataset" vitlite_mezo --arm "$1"
+    local reference="${VITLITE_MEZO_OUT:-$base/tmp/vitlite-cifar-mezo-v1}/$dataset/train"
+    if [[ $dataset == cifar10 || -d $reference ]]; then
+        cmd+=(--reference "$reference")
+    fi
 }
 source "$repo/s-vit/fot_transfer/cifar_queue.sh"

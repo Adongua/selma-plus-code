@@ -19,6 +19,7 @@ LR_ARMS = {'A': ('zo-sft', 1e-6), 'B': ('zo-sft', 3e-6),
            'C': ('zo-pt', 1e-5), 'D': ('zo-pt', 3e-5),
            'E': ('zo-lora', 1e-5), 'F': ('zo-lora', 3e-5)}
 SELECTED = ('B', 'D', 'F')
+DATASETS = {'cifar10': 'CIFAR-10', 'cifar100': 'CIFAR-100'}
 
 
 def default_rates(method):
@@ -39,7 +40,9 @@ def config(args, meta, sizes):
     elif method == 'zo-lora':
         cfg.update(rank=4, alpha=4.)
     if getattr(args, 'arm', None):
-        _, lr = LR_ARMS[args.arm]
+        arm_method, lr = LR_ARMS[args.arm]
+        if arm_method != method or (args.dataset == 'cifar100' and args.arm not in SELECTED):
+            raise ValueError(f'Unexpected arm {args.arm} for {args.dataset} {method}')
         # 10,002 = 6 * 1,667, so validation windows end exactly on epoch boundaries.
         cfg.update(arm=args.arm, lr=lr, head_lr=lr, eval_interval=cfg['steps_per_epoch']//6)
     return cfg
@@ -121,7 +124,7 @@ def stability_line(row, method):
 def lr_summary(report, method, reference=None):
     cfg, seed = report['config'], SEEDS[0]
     rows = report['runs'].get(str(seed), [])
-    print(f"{cfg['arm']} | ViTLite CIFAR-10 {method} | {report['status']} | 种子 {seed}"
+    print(f"{cfg['arm']} | ViTLite {DATASETS[cfg['dataset']]} {method} | {report['status']} | 种子 {seed}"
           f" | BS={cfg['batch_size']} | lr=head_lr={cfg['lr']:g} | σ={cfg['sigma']:g}"
           f" | 已验证 {rows[-1]['step'] if rows else '暂无'} / {report['target']} 步")
     for key in ('progress', 'error'):
@@ -132,6 +135,9 @@ def lr_summary(report, method, reference=None):
     first = next((row for row in rows if row['new_failures']), None)
     observed = f"{first['step']} 步 {first['new_failures'][:5]}" if first else '未见'
     print(f"  初始越界 {rows[0]['failures']} | 首次观测到新增越界 {observed}")
+    if 'queries' in rows[-1]:
+        print(f"  已验证至累计样本 {rows[-1]['train_samples']} | 训练批前向 {rows[-1]['queries']}"
+              f" | 较初始 {rows[-1]['gain_pp']:+.2f} pp")
     by_step = {row['step']: row for row in rows}
     for row in rows:
         print(f"  {row['step']:5d} 步 | Top-1 {row['top1']:.2%} CE {row['loss']:.6f}"
@@ -145,7 +151,7 @@ def confirmation_summary(report, method, reference=None):
     epoch = cfg['steps_per_epoch']
     if target != 5 * epoch or report['seeds'] != list(SEEDS):
         raise ValueError('Expected a five-epoch, three-seed confirmation')
-    print(f"{cfg['arm']} | ViTLite CIFAR-10 {method} | {report['status']} | BS={cfg['batch_size']}"
+    print(f"{cfg['arm']} | ViTLite {DATASETS[cfg['dataset']]} {method} | {report['status']} | BS={cfg['batch_size']}"
           f" | lr=head_lr={cfg['lr']:g} | σ={cfg['sigma']:g} | 每种子目标 {target} 步")
     for key in ('progress', 'error'):
         if key in report:
@@ -175,7 +181,8 @@ def confirmation_summary(report, method, reference=None):
     if len(final) != len(SEEDS):
         return
     fresh = statistics.mean(final[s]['top1'] for s in SEEDS[1:])
-    print(f'  未参与选参的两个种子 | 第 5 轮平均 Top-1 {fresh:.2%}')
+    label = '未参与选参的两个种子' if cfg['dataset'] == 'cifar10' else '未参与预实验的两个种子'
+    print(f'  {label} | 第 5 轮平均 Top-1 {fresh:.2%}')
     if reference:
         old = reference_runs(reference/method/'report.json', cfg, method)
         before = {seed: r['top1'] for seed in SEEDS for r in old.get(str(seed), [])
@@ -236,25 +243,31 @@ def run(args):
     show(report)
 
 
-if __name__ == '__main__':
+def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('stage', choices=('smoke', 'pilot', 'run', 'status', 'confirm', 'confirm-status'))
-    parser.add_argument('dataset', choices=('cifar10', 'cifar100'))
+    parser.add_argument('dataset', choices=DATASETS)
     choice = parser.add_mutually_exclusive_group(required=True)
     choice.add_argument('method', nargs='?', choices=g2_lora.VITLITE_FORMATS)
     choice.add_argument('--arm', choices=LR_ARMS)
-    parser.add_argument('--reference', type=Path, help='read-only original CIFAR-10 train directory')
+    parser.add_argument('--reference', type=Path, help='read-only original CIFAR train directory')
     for key in ('checkpoint', 'mpcvit-root', 'fixed-student', 'archive', 'splits', 'output'):
         parser.add_argument('--'+key, type=Path, required=True)
     parser.add_argument('--device', choices=('cuda', 'cpu'), default='cuda')
     parser.add_argument('--eval-batch', type=int, default=16)
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     if args.stage in ('confirm', 'confirm-status') and args.arm not in SELECTED:
         parser.error('Five-epoch confirmation requires --arm B, D or F')
     if args.arm:
-        if args.dataset != 'cifar10' or args.stage == 'pilot':
-            parser.error('LR arms only support CIFAR-10 and do not use pilot mode')
+        if args.dataset == 'cifar100' and args.arm not in SELECTED:
+            parser.error('CIFAR-100 uses the selected learning rates B, D or F')
+        if args.stage == 'pilot':
+            parser.error('Use run for the two-epoch LR pilot')
         args.method = LR_ARMS[args.arm][0]
     if args.eval_batch < 1:
         parser.error('Provide a positive evaluation batch size')
-    run(args)
+    return args
+
+
+if __name__ == '__main__':
+    run(parse_args())

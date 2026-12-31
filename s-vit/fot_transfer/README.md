@@ -90,6 +90,33 @@ bash "$script" confirm-status
 
 日志在 `logs/<组别>-confirm.log`，正式报告在 `cifar10/confirm/<组别>/report.json`。中断后重复 `confirm`，优先恢复本组的正式检查点。原 `status` 仍查两轮结果。`confirm-status` 可在训练期间查看各轮已完成的种子数、Top-1 均值与样本标准差、平均 CE 和越界情况。主表取各组 `completed` 且第 5 轮 `n=3` 的结果。另列未参与选参的两个种子的末轮均值，若原学习率下的五轮报告匹配，还会显示三种子的配对差值。
 
+### ViTLite 在 CIFAR-100 上复用 CIFAR-10 选出的学习率
+
+在 `run_vitlite_mezo_lr.sh` 的模式后指定 `cifar100`，默认同时提交 B、D、F。省略数据集仍按上面的 CIFAR-10 流程执行。原始学习率实验 `run_vitlite_mezo.sh` 的行为不变。
+
+| 组别 | 方法 | 共同学习率 | 扰动尺度 | 训练参数量（含分类头） |
+| --- | --- | ---: | ---: | ---: |
+| B | ZO-SFT | 3e-6 | 1e-4 | 2,746,660 |
+| D | ZO-PT | 3e-5 | 1e-3 | 19,876 |
+| F | ZO-LoRA | 3e-5 | 1e-3 | 46,948 |
+
+复用 ViTLite CIFAR-100 线性探测的学生权重、40,000 张训练图和 5,000 张内部验证图。各组使用相同的随机初始化分类头，分类头和其余可训练参数联合做双边 MeZO 更新。BS=4，每步两次训练批前向。先用种子 20261107 预实验两轮，共 20,004 步。查看 Top-1、CE、方向系数和相对第 0 步新增的越界位置。
+
+```bash
+script=s-vit/fot_transfer/run_vitlite_mezo_lr.sh
+CUDA_VISIBLE_DEVICES=0,1,2 bash "$script" run cifar100
+bash "$script" status cifar100
+```
+
+预实验完成后，`confirm` 会校验各组的两轮检查点。第一个种子从第 20,005 步继续，另两个种子 20261108、20261109 从头训练。每种子五轮共 50,010 步，报告第 5 轮三个种子的验证 Top-1 均值和样本标准差。
+
+```bash
+CUDA_VISIBLE_DEVICES=0,1,2 bash "$script" confirm cifar100
+bash "$script" confirm-status cifar100
+```
+
+可在 `cifar100` 后追加组别，例如 `run cifar100 D F`。按空闲卡号设置 `CUDA_VISIBLE_DEVICES`，卡数不足时自动排队。默认输出目录为 `~/home/tmp/vitlite-cifar100-mezo-lr-v1/`，可用 `VITLITE_CIFAR100_MEZO_LR_OUT` 指定。日志位于 `logs/`，预实验和五轮报告分别位于 `cifar100/train/<组别>/report.json` 与 `cifar100/confirm/<组别>/report.json`。中断后重复相同命令可从最近保存的验证点继续。
+
 ## 数据与可比性
 
 - 输入官方 CIFAR-10 Python 归档（`cifar-10-python.tar.gz`），验证标准 MD5 `c58f30108f718f92721af3b95e74349a`。加载器在校验后用 Python pickle 读取固定成员，并不解压路径；**只应使用可信来源的官方归档**。MD5 用于检测意外损坏，不是抗攻击的真实性证明。报告另记录归档 SHA-256。
