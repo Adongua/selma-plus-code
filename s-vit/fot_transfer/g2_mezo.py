@@ -33,6 +33,13 @@ def parameter_norms(initial):
     return {k: torch.linalg.vector_norm(torch.stack(v)).item() for k, v in groups.items()}
 
 
+def coefficient_stats(coefficients):
+    return dict(count=len(coefficients), mean=statistics.mean(coefficients),
+                mean_abs=statistics.mean(map(abs, coefficients)),
+                max_abs=max(map(abs, coefficients)),
+                rms=math.sqrt(statistics.mean(c*c for c in coefficients)))
+
+
 def diagnostics(row, initial_norms, coefficients, ranges):
     # Windows span the updates since the previous stored validation, including short tails.
     row['relative_l2'] = {group: value / initial_norms[group]
@@ -40,10 +47,7 @@ def diagnostics(row, initial_norms, coefficients, ranges):
     row['sites'] = {k: v for k, v in ranges['sites'].items()
                     if k.endswith(('.rsa.denominator', '.gelu_input'))}
     if coefficients:
-        row['coefficient'] = dict(count=len(coefficients), mean=statistics.mean(coefficients),
-                                  mean_abs=statistics.mean(map(abs, coefficients)),
-                                  max_abs=max(map(abs, coefficients)),
-                                  rms=math.sqrt(statistics.mean(c*c for c in coefficients)))
+        row['coefficient'] = coefficient_stats(coefficients)
 
 
 def summary(report):

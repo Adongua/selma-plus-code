@@ -1,6 +1,7 @@
 """Check the ViTLite MeZO experiment against the matching LP and direct training."""
 from contextlib import redirect_stdout
 from io import StringIO
+import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -22,9 +23,9 @@ class ViTLiteMeZOTests(unittest.TestCase):
         self.seed = study.SEEDS[0]
         self.data = {k: MiniImages(i) for i, k in enumerate(study.SPLITS)}
 
-    def config(self, method, classes=10, sizes=(13334, 13333, 13333)):
+    def config(self, method, classes=10, sizes=(13334, 13333, 13333), arm=None):
         args = SimpleNamespace(stage='pilot', method=method, dataset=f'cifar{classes}',
-                               device='cpu', eval_batch=4)
+                               device='cpu', eval_batch=4, arm=arm)
         return study.config(args, {'student_sha256': 'example'}, list(sizes))
 
     def test_identical_heads_scopes_and_budget(self):
@@ -102,3 +103,75 @@ class ViTLiteMeZOTests(unittest.TestCase):
         row = g2_lora.evaluate(self.spec, self.base, params, self.data['val'], cfg)
         self.assertIn('b0.gelu_input', row['failures'])
         self.assertGreater(row['out_of_range']['b0.gelu_input'][1], 12)
+
+    def test_lr_pairs_change_only_rate_and_monitoring(self):
+        expected = [('zo-sft', 1e-6), ('zo-sft', 3e-6), ('zo-pt', 1e-5),
+                    ('zo-pt', 3e-5), ('zo-lora', 1e-5), ('zo-lora', 3e-5)]
+        self.assertEqual(study.LR_ARMS, dict(zip('ABCDEF', expected)))
+        for arm, (method, rate) in study.LR_ARMS.items():
+            cfg = self.config(method, arm=arm)
+            self.assertEqual(cfg, dict(self.config(method), arm=arm, eval_interval=1667,
+                                       lr=rate, head_lr=rate))
+            target, seeds, status = study.schedule('run', cfg['steps_per_epoch'], arm)
+            self.assertEqual((target, seeds, status), (20004, (20261107,), 'completed'))
+            checks = [i for i in range(target+1) if g2_lora.evaluation_due(i, target, cfg)]
+            self.assertEqual(checks, sorted([*range(0, 20005, 1667), 400, 1200, 4800]))
+
+    def test_lr_resume_matches_uninterrupted_windows_and_displacement(self):
+        spec = dict(self.spec, classes=10)
+        for arm in 'ACE':
+            method, _ = study.LR_ARMS[arm]
+            cfg = dict(self.config(method, sizes=(5, 5, 5), arm=arm), eval_interval=4)
+            with self.subTest(arm=arm), TemporaryDirectory() as tmp, redirect_stdout(StringIO()):
+                def train(path, target):
+                    return study.run_experiment(path, spec, self.base, self.data, cfg, target,
+                                                [self.seed], 'completed', trainer=g2_lora.train_seed)
+
+                root = Path(tmp)/'resume'
+                train(root, 4)
+                resumed = train(root, 12)
+                self.assertEqual(resumed, train(Path(tmp)/'direct', 12))
+                rows = resumed['runs'][str(self.seed)]
+                self.assertEqual([r['step'] for r in rows], [0, 4, 6, 8, 12])
+                self.assertEqual([r['coefficient']['count'] for r in rows[1:]], [4, 2, 2, 4])
+                self.assertEqual((rows[-1]['queries'], rows[-1]['train_samples']), (24, 30))
+                start = g2_lora.initialize_trainable(spec, cfg, self.seed, self.base)
+                end = torch.load(root/f'{self.seed}.pt', weights_only=True)['trainable']
+                diff = torch.cat([(end[k] - v.detach()).flatten() for k, v in start.items()
+                                  if not k.startswith('head.')])
+                group = {'A': 'backbone', 'C': 'prompt', 'E': 'lora'}[arm]
+                self.assertAlmostEqual(rows[-1][group+'_delta_l2'], diff.norm().item(), places=6)
+                with patch.object(g2_lora, 'mezo_step', side_effect=AssertionError):
+                    self.assertEqual(train(root, 12), resumed)
+
+    def test_lr_status_tracks_transient_failures_and_pairs_only_matching_seed(self):
+        cfg = self.config('zo-sft', arm='A')
+        rows = []
+        for step, failures, coeffs in [(0, ['b0'], []), (10002, ['b0', 'b1'], [-5., 2.]),
+                                       (20004, ['b0'], [4.])]:
+            row = dict(step=step, failures=failures, top1=.6, loss=1.,
+                       backbone_delta_l2=.01, head_delta_l2=.02)
+            g2_lora.record_stability(row, rows, coeffs, {}, {})
+            rows.append(row)
+        self.assertEqual(rows[1]['coefficient']['max_abs_step'], 10001)
+        self.assertEqual([r['new_failures'] for r in rows], [[], ['b1'], []])
+        report = dict(config=cfg, status='completed', target=20004, runs={str(self.seed): rows})
+        old = dict(config=self.config('zo-sft'),
+                   runs={str(self.seed): [dict(step=10002, top1=.45), dict(step=20004, top1=.35)],
+                         str(self.seed+1): [dict(step=20004, top1=.99)]})
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp)/'zo-sft'/'report.json'
+            path.parent.mkdir()
+            path.write_text(json.dumps(old))
+            with redirect_stdout(StringIO()) as out:
+                study.lr_summary(report, 'zo-sft', Path(tmp))
+            self.assertIn("首次观测到新增越界 10002 步 ['b1']", out.getvalue())
+            self.assertIn('同种子差 +15.00 pp', out.getvalue())
+            self.assertIn('同种子差 +25.00 pp', out.getvalue())
+            self.assertEqual(json.loads(path.read_text()), old)
+            old['config']['meta']['student_sha256'] = 'different'
+            path.write_text(json.dumps(old))
+            with redirect_stdout(StringIO()) as out:
+                study.lr_summary(report, 'zo-sft', Path(tmp))
+            self.assertIn('跳过配对', out.getvalue())
+            self.assertNotIn('同种子差', out.getvalue())

@@ -53,6 +53,29 @@ CUDA_VISIBLE_DEVICES=0,1,2 bash "$script" run cifar10
 
 数据集参数可换成 `cifar100` 或 `both`，末尾可加单个方法名，例如 `bash "$script" status cifar100 zo-pt`。省略数据集时，训练仅跑 CIFAR-10，查询默认列出六组。输出根目录默认为 `~/home/tmp/vitlite-cifar-mezo-v1`，可用 `VITLITE_MEZO_OUT` 指定。日志位于 `logs/<数据集>-<方法>-<阶段>.log`，报告位于 `<数据集>/train/<方法>/report.json`。中断后重复原命令可从最近一次保存的验证点恢复。变更权重、划分或训练配置时使用新目录。
 
+### ViTLite 在 CIFAR-10 上的低学习率对照
+
+首轮配置下，ZO-SFT 和 ZO-LoRA 从第一轮到第二轮的验证准确率大幅下降。用 `run_vitlite_mezo_lr.sh` 检查降低学习率后训练能否保持稳定。沿用原实验的种子 20261107、初始化、数据顺序、BS=4、双边差分和扰动尺度。每组同时降低分类头和其余可训练参数的学习率。每组跑 2 轮，共 20,004 步、80,000 个训练样本和 40,008 次训练批前向。结果用于选参，五轮三种子结果另行报告。
+
+| 方法 | 原学习率 | 较低学习率 | 较高学习率 | 扰动尺度 |
+| --- | ---: | ---: | ---: | ---: |
+| ZO-SFT | 1e-5 | A · 1e-6 | B · 3e-6 | 1e-4 |
+| ZO-PT | 1e-4 | C · 1e-5 | D · 3e-5 | 1e-3 |
+| ZO-LoRA | 1e-4 | E · 1e-5 | F · 3e-5 | 1e-3 |
+
+```bash
+script=s-vit/fot_transfer/run_vitlite_mezo_lr.sh
+# 可选，每种方法选一组做两步短测
+CUDA_VISIBLE_DEVICES=0,1,2 bash "$script" smoke A C E
+# 六组依次分配到指定的空闲卡，每卡同时运行一组
+CUDA_VISIBLE_DEVICES=0,1,2 bash "$script" run
+bash "$script" status
+```
+
+可在 `run` 或 `status` 后指定组别，例如 `run A B`。中断后重复同一启动命令，从最近一次验证点恢复，已完成组自动跳过。输出默认在 `~/home/tmp/vitlite-cifar10-mezo-lr-v1/`，可通过 `VITLITE_MEZO_LR_OUT` 修改。日志在 `logs/<组别>-run.log`，报告在 `cifar10/train/<组别>/report.json`。短测使用独立的 `cifar10/smoke/` 目录。脚本只读原五轮实验目录（可用 `VITLITE_MEZO_OUT` 指定），配置匹配时显示同方法、同种子、同轮次的 Top-1 差值。
+
+保留第 0、400、1,200 和 4,800 步的验证，另外每 1,667 步评估 5,000 张验证图，覆盖两个轮末。每次记录分类头和其余可训练参数相对初始化的 L2 位移，LoRA 包含 A、B 两个矩阵。方向系数 `c = (CE+ - CE-) / (2σ)` 的均值、绝对值均值、均方根、最大绝对值及其步数按相邻验证点间的所有更新统计。新增越界位置以第 0 步为参照。首次观测步数只表示首次在验证时发现该问题，不能精确定位到触发越界的训练步。
+
 ## 数据与可比性
 
 - 输入官方 CIFAR-10 Python 归档（`cifar-10-python.tar.gz`），验证标准 MD5 `c58f30108f718f92721af3b95e74349a`。加载器在校验后用 Python pickle 读取固定成员，并不解压路径；**只应使用可信来源的官方归档**。MD5 用于检测意外损坏，不是抗攻击的真实性证明。报告另记录归档 SHA-256。

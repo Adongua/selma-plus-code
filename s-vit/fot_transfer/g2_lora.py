@@ -18,6 +18,7 @@ from .calibrate import emit
 from .full_zo import Directions
 from .g2_cifar import metrics, prepare, transfer_steps
 from .g2_fozo import SEEDS, encode, initialize
+from .g2_mezo import coefficient_stats, evaluation_due
 from .grid_fot import training_stream
 from .vit21k_original import OriginalOps
 
@@ -192,6 +193,21 @@ def log_progress(root, report, **progress):
     write_json(root/'report.json', report)
 
 
+def record_stability(row, rows, coefficients, trainable, initial_lora):
+    # Compare with step zero even if a site disappears and later returns.
+    baseline = rows[0] if rows else row
+    row['new_failures'] = sorted(set(row['failures']) - set(baseline['failures']))
+    if initial_lora:
+        # B starts at zero, but changes to A also contribute to adapter displacement.
+        row['lora_delta_l2'] = torch.linalg.vector_norm(torch.stack([
+            (trainable[k] - v).norm() for k, v in initial_lora.items()])).item()
+    if coefficients:
+        stats = coefficient_stats(coefficients)
+        peak = max(range(len(coefficients)), key=lambda i: abs(coefficients[i]))
+        stats['max_abs_step'] = row['step'] - len(coefficients) + 1 + peak
+        row['coefficient'] = stats
+
+
 def train_seed(root, report, spec, base, data, seed):
     cfg, target = report['config'], report['target']
     trainable = initialize_trainable(spec, cfg, seed, base)
@@ -201,6 +217,10 @@ def train_seed(root, report, spec, base, data, seed):
     initial_head = {k: v.detach().clone() for k, v in trainable.items() if k.startswith('head.')}
     if 'prompt' in trainable:
         initial_prompt = trainable['prompt'].detach().clone()
+    diagnose = mezo and 'eval_interval' in cfg
+    if diagnose:
+        coefficients = []
+        initial_lora = {k: v.detach().clone() for k, v in trainable.items() if k.endswith(('.A', '.B'))}
     if mezo:
         trainable = {k: v.detach() for k, v in trainable.items()}
         sampler = Directions('mezo', seed, 1, 1)
@@ -233,6 +253,8 @@ def train_seed(root, report, spec, base, data, seed):
             x, y = x.to(cfg['device']), y.to(cfg['device'])
             if mezo:
                 stats = mezo_step(spec, base, trainable, cfg, sampler, step, x, y)
+                if diagnose:
+                    coefficients.append(stats['coefficient'])
             else:
                 optimizer.zero_grad(set_to_none=True)
                 logits = predict(spec, ops, x, cfg)[0]
@@ -247,7 +269,7 @@ def train_seed(root, report, spec, base, data, seed):
                     stats = dict(batch_ce=loss.item())
                 log_progress(root, report, seed=seed, epoch=epoch, step=step,
                              train_samples=samples, owner=owner, **stats)
-            if step not in (400, 1200, 4800, target) and step % cfg['steps_per_epoch']:
+            if not evaluation_due(step, target, cfg):
                 continue
         score = evaluate(spec, base, trainable, data['val'], cfg)
         if step and score.get('b_norm') == 0:
@@ -266,7 +288,10 @@ def train_seed(root, report, spec, base, data, seed):
             row['backbone_delta_l2'] = torch.linalg.vector_norm(torch.stack([
                 (v.detach()-base[k]).norm() for k, v in trainable.items()
                 if not k.startswith('head.')])).item()
-        for key in ('prompt_delta_l2', 'backbone_delta_l2'):
+        if diagnose:
+            record_stability(row, rows, coefficients, trainable, initial_lora)
+            coefficients.clear()
+        for key in ('prompt_delta_l2', 'backbone_delta_l2', 'lora_delta_l2'):
             if key in row and (not math.isfinite(row[key]) or (step and row[key] == 0)):
                 raise ArithmeticError(f'Invalid {key}')
         snapshot = dict(config=cfg, seed=seed, rows=rows+[row],
