@@ -1,5 +1,6 @@
-"""Single-GPU CIFAR-100 pilot of full-parameter ZO-Muon on the G2 student."""
+"""Single-GPU CIFAR-100 comparisons of full-parameter ZO-Muon on the G2 student."""
 import argparse
+from functools import partial
 import importlib.util
 import json
 import math
@@ -28,27 +29,38 @@ STUDY = 'g2_cifar100_zo_muon_v1'
 QS = (1, 4, 8, 16)
 UPDATES = 100
 BUDGET = math.lcm(*(q+1 for q in QS))
+RUN_QS = (4, 8, 16)
+RUN_UPDATES = 1000
+RUN_BUDGET = 15300
 OPTIMIZER = VIT_ROOT/'zo_optimizer.py'
 
 
-def targets(q):
-    return UPDATES, BUDGET // (q+1)
+def limits(extended):
+    return (RUN_UPDATES, RUN_BUDGET) if extended else (UPDATES, BUDGET)
 
 
-def schedule(qs, smoke=False):
-    # Finish the matched-step comparison first. q=16 reaches its query budget
-    # before the 100th update, so it needs no second pass.
+def targets(q, extended=False):
+    updates, budget = limits(extended)
+    if budget % (q+1):
+        raise ValueError(f'Cannot match {budget} queries for q={q}')
+    return updates, budget // (q+1)
+
+
+def schedule(qs, smoke=False, extended=False):
+    # Finish the matched-step comparison first. q=16 reaches its query budget earlier.
     if smoke:
         return [(q, 1) for q in qs]
-    return ([(q, UPDATES) for q in qs] +
-            [(q, targets(q)[1]) for q in reversed(qs) if targets(q)[1] > UPDATES])
+    plan = [(q, *targets(q, extended)) for q in qs]
+    return ([(q, steps) for q, steps, _ in plan] +
+            [(q, end) for q, steps, end in reversed(plan) if end > steps])
 
 
-def config(meta, device, q):
+def config(meta, device, q, extended=False):
+    updates, budget = limits(extended)
     return dict(study=STUDY, meta=meta, device=device, q=q, seed=SEED, rank=64,
                 interval=100, lr=.01, sigma=.001, vector_lr=.0001, weight_decay=0.,
                 head_init='zeros', batch_size=2 if meta['smoke'] and device == 'cpu' else 256,
-                eval_batch=64, updates=UPDATES, budget=BUDGET, multiple_sample=True,
+                eval_batch=64, updates=updates, budget=budget, multiple_sample=True,
                 augmentation='RandomResizedCrop(224,scale=(.05,1),ratio=(3/4,4/3))',
                 sampling='round_robin_full_batches', optimizer_sha256=digest(OPTIMIZER))
 
@@ -129,16 +141,41 @@ def restore(path, report, model, opt, seed):
         model.queries = rows[-1]['queries']
         opt.step_curr = rows[-1]['step']
         opt.P_matrices = {k: p.to(cfg['device']) for k, p in state['basis'].items()}
-        expected = {name for name, param in model.named_parameters() if param.ndim >= 2}
-        if model.queries != opt.step_curr*(cfg['q']+1) or (opt.step_curr and set(opt.P_matrices) != expected):
+        expected = {name: (param.shape[0], min(param.shape[0], cfg['rank']))
+                    for name, param in model.named_parameters() if param.ndim >= 2}
+        shapes = {k: tuple(v.shape) for k, v in opt.P_matrices.items()}
+        if model.queries != opt.step_curr*(cfg['q']+1) or (opt.step_curr and shapes != expected):
             raise ValueError('Incompatible query count or incomplete projection state')
     elif rows:
         raise FileNotFoundError(path)
     return rows
 
 
+def import_pilot(source, cfg, model, opt, seed):
+    """Read a completed pilot without mutating it. Only the two budgets may change."""
+    path = source/'report.json'
+    checkpoint = source/f'{seed}.pt'
+    if not path.exists() and not checkpoint.exists():
+        emit('no_pilot', q=cfg['q'], start_step=0, path=str(source))
+        return []
+    pilot = json.loads(path.read_text())
+    steps = targets(cfg['q'])
+    rows = pilot['runs'].get(str(seed), [])
+    if (pilot['config'] != dict(cfg, updates=UPDATES, budget=BUDGET)
+            or pilot['status'] != 'pilot_only' or pilot['seeds'] != [seed]
+            or pilot['target'] != max(steps) or not rows or rows[-1]['step'] != max(steps)
+            or not {0, *steps}.issubset(r['step'] for r in rows)
+            or any(r['queries'] != r['step']*(cfg['q']+1)
+                   or r['train_samples'] != r['step']*cfg['batch_size'] for r in rows)):
+        raise ValueError(f'Incompatible or incomplete ZO-Muon pilot at {path}')
+    restored = restore(checkpoint, pilot, model, opt, seed)
+    if restored != rows:
+        raise ValueError(f'Pilot checkpoint and report disagree at {source}')
+    return restored
+
+
 @torch.no_grad()
-def train_seed(root, report, spec, base, data, seed):
+def train_seed(root, report, spec, base, data, seed, *, pilot_root=None):
     cfg, target = report['config'], report['target']
     bs, device, q = cfg['batch_size'], cfg['device'], cfg['q']
     model = Student(spec, base, cfg)
@@ -146,6 +183,21 @@ def train_seed(root, report, spec, base, data, seed):
     path = root/f'{seed}.pt'
     rows = restore(path, report, model, opt, seed)
     batches = TrainBatches(data, seed, bs)
+
+    def checkpoint():
+        if not cfg['meta']['smoke']:
+            save(path, dict(config=cfg, seed=seed, rows=rows, keys=list(base),
+                            delta=model.state_dict(), basis=opt.P_matrices))
+        report.pop('progress', None)
+        write_json(root/'report.json', report)
+
+    if not rows and pilot_root is not None:
+        source = pilot_root/f'q{q}'
+        rows.extend(import_pilot(source, cfg, model, opt, seed))
+        if rows:
+            report['pilot_step'] = opt.step_curr
+            checkpoint()
+            emit('pilot_restored', q=q, step=opt.step_curr, queries=model.queries, path=str(source))
 
     def record(step):
         params = model.weights()
@@ -159,11 +211,7 @@ def train_seed(root, report, spec, base, data, seed):
                    train_samples=step*bs, delta_l2=delta_norms(params, base), failures=failures,
                    new_failures=sorted(set(failures)-set(rows[0]['failures'])) if rows else [], **score)
         rows.append(row)
-        if not cfg['meta']['smoke']:
-            save(path, dict(config=cfg, seed=seed, rows=rows, keys=list(base),
-                            delta=model.state_dict(), basis=opt.P_matrices))
-        report.pop('progress', None)
-        write_json(root/'report.json', report)
+        checkpoint()
         emit('step_evaluation', q=q, seed=seed, **row)
 
     if not rows:
@@ -185,11 +233,12 @@ def train_seed(root, report, spec, base, data, seed):
             report['progress'] = progress
             write_json(root/'report.json', report)
             emit('training_progress', q=q, **progress)
-        if step in targets(q) or step == target or step % 100 == 0:
+        if step in (cfg['updates'], cfg['budget']//(q+1), target) or step % 100 == 0:
             record(step)
 
 
-def summary(root, qs):
+def summary(root, qs, extended=False):
+    updates, budget = limits(extended)
     print(f'G2 ViT-B/16 | CIFAR-100 | 全参数 ZO-Muon | 种子 {SEED} | {root}')
     scores = {}
     common = None
@@ -202,7 +251,7 @@ def summary(root, qs):
         cfg = report['config']
         shared = {k: v for k, v in cfg.items() if k != 'q'}
         if (cfg['study'] != STUDY or cfg['q'] != q or cfg['seed'] != SEED or
-                (cfg['updates'], cfg['budget']) != (UPDATES, BUDGET) or
+                (cfg['updates'], cfg['budget']) != (updates, budget) or
                 (common is not None and common != shared)):
             raise ValueError(f'Incompatible ZO-Muon report {path}')
         common = shared
@@ -210,7 +259,7 @@ def summary(root, qs):
         scores[q] = {row['step']: row for row in rows}
         last = rows[-1]['step'] if rows else 0
         now = report.get('progress', {}).get('step', last)
-        limit = 1 if cfg['meta']['smoke'] else max(targets(q))
+        limit = 1 if cfg['meta']['smoke'] else max(targets(q, extended))
         state = report['status']
         if state == 'pilot_only':
             state = '预实验完成' if last == limit else '等步数完成，等待续跑'
@@ -220,14 +269,17 @@ def summary(root, qs):
             print(report['error'])
         if rows:
             print(f"  初始 Top-1 {rows[0]['top1']:.2%} | 初始越界 {rows[0]['failures']}")
+            if extended:
+                print(f"  沿用预实验 {report.get('pilot_step', 0)} 步 | 最近验证 Top-1 {rows[-1]['top1']:.2%} "
+                      f"| CE {rows[-1]['loss']:.6f} | 累计训练批前向 {rows[-1]['queries']}")
     if not common or common['meta']['smoke']:
         return
     print(f"BS={common['batch_size']} | 矩阵 lr={common['lr']} | 向量 lr={common['vector_lr']} "
           f"| rank={common['rank']} | σ={common['sigma']} | 只计训练批前向")
-    for i, label in enumerate((f'等更新步数 {UPDATES}', f'等查询预算 {BUDGET}')):
+    for i, label in enumerate((f'等更新步数 {updates}', f'等查询预算 {budget}')):
         print(label)
         for q in qs:
-            step = targets(q)[i]
+            step = targets(q, extended)[i]
             row = scores.get(q, {}).get(step)
             if row is None:
                 print(f'q={q:2d} | 第 {step} 步待验证')
@@ -241,11 +293,14 @@ def summary(root, qs):
 
 def run(a):
     smoke = a.stage == 'smoke'
-    root = a.output/('smoke' if smoke else 'pilot')
-    if a.stage == 'status':
-        return summary(root, a.q)
+    extended = a.stage in ('run', 'run-status')
+    root = a.output/('run' if extended else 'pilot')
+    if smoke:
+        root = a.output/'smoke'
+    if a.stage in ('status', 'run-status'):
+        return summary(root, a.q, extended)
     if a.device == 'cuda' and torch.cuda.device_count() != 1:
-        raise ValueError('Set CUDA_VISIBLE_DEVICES to a single GPU for this serial pilot')
+        raise ValueError('Set CUDA_VISIBLE_DEVICES to a single GPU per ZO-Muon process')
     torch.set_float32_matmul_precision('highest')
     torch.backends.cudnn.allow_tf32 = False
     spec, params, data, meta = prepare(a, smoke, dataset='cifar100')
@@ -257,33 +312,37 @@ def run(a):
     base = {k: v.to(device=a.device, dtype=torch.float32) for k, v in params.items()}
     del params
     failed = []
-    for q, target in schedule(a.q, smoke):
+    trainer = partial(train_seed, pilot_root=a.output/'pilot') if extended else train_seed
+    for q, target in schedule(a.q, smoke, extended):
         if q in failed:
             continue
-        cfg = config(meta, a.device, q)
+        cfg = config(meta, a.device, q, extended)
         if a.device == 'cuda':
             torch.cuda.reset_peak_memory_stats()
         emit('start', q=q, target=target, bs=cfg['batch_size'], seed=SEED, path=str(root/f'q{q}'))
+        status = 'smoke_only' if smoke else 'pilot_only'
+        if extended and target == max(targets(q, extended)):
+            status = 'completed'
         try:
-            run_experiment(root/f'q{q}', spec, base, data, cfg, target, [SEED],
-                           'smoke_only' if smoke else 'pilot_only', trainer=train_seed)
+            run_experiment(root/f'q{q}', spec, base, data, cfg, target, [SEED], status, trainer=trainer)
         except ArithmeticError as exc:
             failed.append(q)
             emit('numerical_failure', q=q, error=str(exc))
-    summary(root, a.q)
+    summary(root, a.q, extended)
     if failed:
         raise SystemExit(f'Numerical failure for q={failed}. See the individual reports.')
 
 
 if __name__ == '__main__':
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument('stage', choices=['smoke', 'pilot', 'status'])
+    p.add_argument('stage', choices=['smoke', 'pilot', 'status', 'run', 'run-status'])
     p.add_argument('q', type=int, nargs='*')
     for key in ('archive', 'splits', 'student', 'output'):
         p.add_argument('--'+key, type=Path, required=True)
     p.add_argument('--device', choices=['cuda', 'cpu'], default='cuda')
     args = p.parse_args()
-    args.q = args.q or list(QS)
-    if len(set(args.q)) != len(args.q) or not set(args.q) <= set(QS):
-        p.error('Choose distinct q values from 1, 4, 8, 16')
+    choices = RUN_QS if args.stage in ('run', 'run-status') else QS
+    args.q = args.q or list(choices)
+    if len(set(args.q)) != len(args.q) or not set(args.q) <= set(choices):
+        p.error(f'Choose distinct q values from {choices}')
     run(args)

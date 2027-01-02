@@ -13,7 +13,7 @@ export PYTHONPATH="$repo/s-vit:$repo/CrypTen-main/benchmarks${PYTHONPATH:+:$PYTH
 export OMP_NUM_THREADS="${OMP_NUM_THREADS:-1}"
 
 if (( $# == 0 )); then set -- status; fi
-if [[ $1 == smoke || $1 == pilot ]]; then
+if [[ $1 == smoke || $1 == pilot || $1 == run ]]; then
     for file in "$archive" "$src/best.pt" "$src/distill.json"; do
         [[ -r $file ]] || { echo "缺少输入文件 $file" >&2; exit 1; }
     done

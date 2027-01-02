@@ -1,5 +1,6 @@
 """CPU checks for matched ZO-Muon budgets with the repository's ViT optimizer."""
 from contextlib import redirect_stdout
+from functools import partial
 import io
 import json
 from pathlib import Path
@@ -32,6 +33,65 @@ class MuonTests(unittest.TestCase):
             updates, steps = study.targets(q)
             self.assertEqual(updates, 100)
             self.assertEqual(steps*(q+1), 1530)
+
+    def test_extended_schedule(self):
+        self.assertEqual(study.schedule(study.RUN_QS, extended=True), [
+            (4, 1000), (8, 1000), (16, 1000), (8, 1700), (4, 3060)])
+        self.assertEqual(study.targets(16, True), (1000, 900))
+        additional = 0
+        for q in study.RUN_QS:
+            steps = study.targets(q, True)
+            self.assertEqual(steps[1]*(q+1), 15300)
+            additional += (max(steps)-max(study.targets(q)))*(q+1)
+        self.assertEqual(additional, 42840)
+
+    @patch.object(study, 'UPDATES', 2)
+    @patch.object(study, 'BUDGET', 15)
+    @patch.object(study, 'RUN_UPDATES', 5)
+    @patch.object(study, 'RUN_BUDGET', 35)
+    def test_extended_import_is_read_only_and_restarts_from_own_state(self):
+        self.spec['stride'] = [222, 222]
+        data = parties()
+        data['val'] = data['party-0']
+        with TemporaryDirectory() as tmp, redirect_stdout(io.StringIO()):
+            top = Path(tmp)
+            pilot = top/'pilot'/'q4'
+            long = top/'run'/'q4'
+            direct = top/'direct'/'q4'
+            pt = f'{study.SEED}.pt'
+
+            def train(root, target):
+                cfg = dict(study.config(self.meta, 'cpu', 4, extended=root != pilot),
+                           batch_size=3, eval_batch=3, interval=5)
+                trainer = partial(study.train_seed, pilot_root=pilot.parent) if root == long else study.train_seed
+                return study.run_experiment(root, self.spec, self.base, data, cfg, target,
+                                            [study.SEED], 'pilot_only', trainer=trainer)
+
+            train(pilot, 2)
+            with self.assertRaisesRegex(ValueError, 'incomplete'):
+                train(long, 5)
+            train(pilot, 3)
+            saved = {file: (pilot/file).read_bytes() for file in ('report.json', pt)}
+            with self.assertRaisesRegex(ValueError, 'Incompatible'):
+                study.import_pilot(pilot, dict(study.config(self.meta, 'cpu', 4, True),
+                                               batch_size=3, eval_batch=3, interval=5, lr=.02),
+                                   None, None, study.SEED)
+            with patch.object(study, 'update', wraps=study.update) as advance:
+                report = train(long, 5)
+                self.assertEqual(report['pilot_step'], 3)
+                self.assertEqual([call.args[3] for call in advance.call_args_list], [4, 5])
+            for file, content in saved.items():
+                self.assertEqual((pilot/file).read_bytes(), content)
+            with patch.object(study, 'import_pilot', side_effect=AssertionError('stale restart')):
+                report = train(long, 7)
+                self.assertEqual(train(long, 5), report)
+            train(direct, 7)
+            a, b = [torch.load(root/pt, weights_only=True) for root in (direct, long)]
+            for key in ('basis', 'delta'):
+                torch.testing.assert_close(a[key], b[key], rtol=0, atol=0)
+            self.assertEqual(a['rows'][-1], b['rows'][-1])
+            self.assertEqual([(r['step'], r['queries']) for r in b['rows']],
+                             [(0, 0), (2, 10), (3, 15), (5, 25), (7, 35)])
 
     def test_real_optimizer_counts_and_paired_probes(self):
         x = torch.randn(2, 3, 4, 4, generator=torch.Generator().manual_seed(37))
