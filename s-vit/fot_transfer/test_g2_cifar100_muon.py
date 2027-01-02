@@ -63,7 +63,7 @@ class MuonTests(unittest.TestCase):
             def train(root, target):
                 cfg = dict(study.config(self.meta, 'cpu', 4, extended=root != pilot),
                            batch_size=3, eval_batch=3, interval=5)
-                trainer = partial(study.train_seed, pilot_root=pilot.parent) if root == long else study.train_seed
+                trainer = partial(study.train_seed, previous_root=pilot.parent) if root == long else study.train_seed
                 return study.run_experiment(root, self.spec, self.base, data, cfg, target,
                                             [study.SEED], 'pilot_only', trainer=trainer)
 
@@ -73,16 +73,16 @@ class MuonTests(unittest.TestCase):
             train(pilot, 3)
             saved = {file: (pilot/file).read_bytes() for file in ('report.json', pt)}
             with self.assertRaisesRegex(ValueError, 'Incompatible'):
-                study.import_pilot(pilot, dict(study.config(self.meta, 'cpu', 4, True),
-                                               batch_size=3, eval_batch=3, interval=5, lr=.02),
-                                   None, None, study.SEED)
+                study.import_previous(pilot, dict(study.config(self.meta, 'cpu', 4, True),
+                                                  batch_size=3, eval_batch=3, interval=5, lr=.02),
+                                      None, None, study.SEED)
             with patch.object(study, 'update', wraps=study.update) as advance:
                 report = train(long, 5)
                 self.assertEqual(report['pilot_step'], 3)
                 self.assertEqual([call.args[3] for call in advance.call_args_list], [4, 5])
             for file, content in saved.items():
                 self.assertEqual((pilot/file).read_bytes(), content)
-            with patch.object(study, 'import_pilot', side_effect=AssertionError('stale restart')):
+            with patch.object(study, 'import_previous', side_effect=AssertionError('stale restart')):
                 report = train(long, 7)
                 self.assertEqual(train(long, 5), report)
             train(direct, 7)
@@ -92,6 +92,74 @@ class MuonTests(unittest.TestCase):
             self.assertEqual(a['rows'][-1], b['rows'][-1])
             self.assertEqual([(r['step'], r['queries']) for r in b['rows']],
                              [(0, 0), (2, 10), (3, 15), (5, 25), (7, 35)])
+
+    def test_continuation_budgets_and_paired_summary(self):
+        self.assertEqual(study.extend_schedule(study.EXTEND_QS),
+                         [(8, 3400), (16, 1800), (8, 6800), (16, 3600)])
+        self.assertEqual(study.extend_schedule([16]), [(16, 1800), (16, 3600)])
+        with TemporaryDirectory() as tmp, redirect_stdout(io.StringIO()) as captured:
+            root = Path(tmp)
+            for q in study.EXTEND_QS:
+                cfg = study.extension_config(self.meta, 'cpu', q)
+                rows = []
+                for queries, score in [(0, .01), (15300, .48 if q == 16 else .4458),
+                                       (30600, .51), (61200, .62)]:
+                    step = queries//(q+1)
+                    rows.append(dict(step=step, samples=5000, top1=score, loss=4., queries=queries,
+                                     train_samples=step*256, failures=[], new_failures=[]))
+                if q == 16:
+                    rows.insert(2, dict(rows[1], step=1000, queries=17000, train_samples=256000, top1=.4982))
+                path = root/f'q{q}'/'report.json'
+                path.parent.mkdir()
+                path.write_text(json.dumps(dict(config=cfg, status='completed', runs={str(study.SEED): rows})))
+            study.summary(root, study.EXTEND_QS, 'extend')
+            text = captured.getvalue()
+            self.assertIn('+3.42 pp', text)
+            self.assertNotIn('49.82%', text)
+            for budget in (15300, 30600, 61200):
+                self.assertIn(f'等查询预算 {budget}', text)
+                self.assertEqual(text.count(f'| {budget} 次'), 2)
+
+    @patch.object(study, 'RUN_UPDATES', 3)
+    @patch.object(study, 'RUN_BUDGET', 34)
+    @patch.object(study, 'EXTEND_BUDGETS', (68, 119))
+    def test_continuation_requires_run_and_preserves_its_checkpoint(self):
+        self.spec['stride'] = [222, 222]
+        data = parties()
+        data['val'] = data['party-0']
+        seed = study.SEED
+        with TemporaryDirectory() as tmp, redirect_stdout(io.StringIO()):
+            source = Path(tmp)/'run'/'q16'
+            dest = Path(tmp)/'extend'/'q16'
+            direct = Path(tmp)/'direct'
+            original = dict(study.config(self.meta, 'cpu', 16, True), batch_size=3, interval=5)
+            cfg = dict(study.extension_config(self.meta, 'cpu', 16), batch_size=3, interval=5)
+            trainer = partial(study.train_seed, previous_root=source.parent)
+
+            def train(root, settings, target, worker=study.train_seed):
+                return study.run_experiment(root, self.spec, self.base, data, settings, target,
+                                            [seed], 'completed', trainer=worker)
+
+            with self.assertRaises(FileNotFoundError):
+                train(dest, cfg, 4, trainer)
+            train(source, original, 3)
+            saved = {p: p.read_bytes() for p in source.iterdir()}
+            with self.assertRaisesRegex(ValueError, 'Incompatible'):
+                study.import_previous(source, dict(cfg, sigma=.1), None, None, seed)
+            with patch.object(study, 'update', wraps=study.update) as advance:
+                report = train(dest, cfg, 4, trainer)
+                self.assertEqual(report['run_step'], 3)
+                self.assertEqual([call.args[3] for call in advance.call_args_list], [4])
+            with patch.object(study, 'import_previous', side_effect=AssertionError('stale import')):
+                train(dest, cfg, 7, trainer)
+            train(direct, cfg, 7)
+            a, b = [torch.load(root/f'{seed}.pt', weights_only=True) for root in (direct, dest)]
+            for key in ('delta', 'basis'):
+                torch.testing.assert_close(a[key], b[key], rtol=0, atol=0)
+            self.assertEqual([r['queries'] for r in b['rows']], [0, 34, 51, 68, 119])
+            self.assertEqual(a['rows'][-1], b['rows'][-1])
+            for path, contents in saved.items():
+                self.assertEqual(path.read_bytes(), contents)
 
     def test_real_optimizer_counts_and_paired_probes(self):
         x = torch.randn(2, 3, 4, 4, generator=torch.Generator().manual_seed(37))

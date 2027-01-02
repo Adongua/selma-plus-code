@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# One process on one visible GPU. Run q values sequentially.
+# One visible GPU per worker. The continuation can split its two q values across two cards.
 set -euo pipefail
 umask 077
 repo=$(cd "$(dirname "$0")/../.." && pwd)
@@ -13,10 +13,37 @@ export PYTHONPATH="$repo/s-vit:$repo/CrypTen-main/benchmarks${PYTHONPATH:+:$PYTH
 export OMP_NUM_THREADS="${OMP_NUM_THREADS:-1}"
 
 if (( $# == 0 )); then set -- status; fi
-if [[ $1 == smoke || $1 == pilot || $1 == run ]]; then
+if [[ $1 == smoke || $1 == pilot || $1 == run || $1 == extend ]]; then
     for file in "$archive" "$src/best.pt" "$src/distill.json"; do
         [[ -r $file ]] || { echo "缺少输入文件 $file" >&2; exit 1; }
     done
 fi
-exec python -u -m fot_transfer.g2_cifar100_muon "$@" --archive "$archive" \
-    --splits "$splits" --student "$src" --output "$out" --device "${VIT21K_DEVICE:-cuda}"
+device="${VIT21K_DEVICE:-cuda}"
+cmd=(python -u -m fot_transfer.g2_cifar100_muon)
+inputs=(--archive "$archive" --splits "$splits" --student "$src" --output "$out" --device "$device")
+if [[ $1 == extend && $# == 1 && $device == cuda && ${CUDA_VISIBLE_DEVICES:-} =~ ^([0-9]+),([0-9]+)$ ]]; then
+    first=${BASH_REMATCH[1]}
+    second=${BASH_REMATCH[2]}
+    [[ $first != "$second" ]] || { echo "请指定两张不同的显卡" >&2; exit 2; }
+    echo "ZO-Muon q=8 使用 GPU ${first}，q=16 使用 GPU ${second}"
+    CUDA_VISIBLE_DEVICES="$first" "${cmd[@]}" extend 8 "${inputs[@]}" &
+    pid8=$!
+    CUDA_VISIBLE_DEVICES="$second" "${cmd[@]}" extend 16 "${inputs[@]}" &
+    pid16=$!
+    stop_muon_workers() {
+        trap - INT TERM
+        for pid in $(jobs -pr); do
+            kill -TERM "$pid" 2>/dev/null || true
+        done
+        wait
+        exit 130
+    }
+    trap stop_muon_workers INT TERM
+    rc=0
+    wait "$pid8" || rc=$?
+    wait "$pid16" || rc=$?
+    trap - INT TERM
+    "${cmd[@]}" extend-status "${inputs[@]}"
+    exit "$rc"
+fi
+exec "${cmd[@]}" "$@" "${inputs[@]}"

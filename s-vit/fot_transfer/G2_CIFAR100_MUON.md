@@ -1,6 +1,46 @@
 # G2 ViT-B/16 在 CIFAR-100 上的全参数 ZO-Muon 实验
 
-本实验比较不同扰动方向数 q 下的明文验证准确率。两阶段均使用种子 20261107，批量大小 256，训练设置不变。结果仅代表该种子在指定预算下的表现。
+本实验比较不同扰动方向数 q 下的明文验证准确率。各阶段均使用种子 20261107，批量大小 256，训练设置不变。结果仅代表该种子在指定预算下的表现。
+
+## 第三阶段 · 按相同前向预算继续 q=8 和 q=16
+
+从第二阶段的末步断点继续训练，查看 q=16 在更大预算下能否保持对 q=8 的准确率优势。预算按每组从第 0 步起累计的训练批前向计，每步使用 q+1 次前向。
+
+| q | 续跑起点 | 15,300 次前向 | 30,600 次前向 | 61,200 次前向 | 本次新增训练批前向 |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 8 | 第 1,700 步 | 第 1,700 步 | 第 3,400 步 | 第 6,800 步 | 45,900 |
+| 16 | 第 1,000 步 | 第 900 步 | 第 1,800 步 | 第 3,600 步 | 44,200 |
+
+q=16 已完成 17,000 次前向。脚本保留第 900 步用于等预算比较，从第 1,000 步的模型状态和投影矩阵继续。两组合计新增 90,100 次训练批前向，验证另计。
+
+在服务器上进入仓库，先确认可用显卡。
+
+```bash
+cd "$HOME/home/selma-plus-code"
+conda activate selma-plus
+git pull --ff-only origin main
+nvidia-smi
+```
+
+如果 GPU 0 和 1 空闲，以下命令会将 q=8 分配到第一张卡、q=16 分配到第二张卡。每组到达 30,600 次前向后自动继续到 61,200 次。
+
+```bash
+CUDA_VISIBLE_DEVICES=0,1 bash s-vit/fot_transfer/run_g2_cifar100_muon.sh extend
+```
+
+如果只有一张空闲卡，例如 GPU 3，改用以下命令。脚本会先让两组都达到 30,600 次前向，再依次跑到 61,200 次。单独续跑一组可用 `extend 8` 或 `extend 16`。避免重复启动同一组。
+
+```bash
+CUDA_VISIBLE_DEVICES=3 bash s-vit/fot_transfer/run_g2_cifar100_muon.sh extend
+```
+
+另开终端查看进度。每个预算下两组均已验证时，报告会显示 q=16 相对 q=8 的 Top-1 差值，单位为百分点。新增越界列出当前验证时越界且第 0 步未越界的项目，初始越界单独列出。
+
+```bash
+bash s-vit/fot_transfer/run_g2_cifar100_muon.sh extend-status
+```
+
+首次启动时，脚本只读第二阶段的 `run/q*/report.json` 和 `run/q*/20261107.pt`。文件缺失、训练未完成或配置不一致时会报错。成功导入后输出 `run_restored`。每 100 步验证并保存，`extend/q*/report.json` 保留历史指标，`extend/q*/20261107.pt` 保留最新断点。中断后重复原命令即可从第三阶段已保存的断点继续。
 
 ## 第二阶段 · 从已有预实验续跑
 
@@ -65,4 +105,4 @@ bash s-vit/fot_transfer/run_g2_cifar100_muon.sh status
 - 参考 `ZO-Muon/vit/README.md` 中 CIFAR-100 的低维设置，改用 G2 ViT-B/16 和上述预实验预算。矩阵学习率 0.01，投影秩上限 64，第 1 步及每 100 步刷新投影，扰动尺度 0.001，权重衰减 0。一维参数沿用仓库实现的零阶 SGD 更新，学习率 0.0001。
 - 批量大小 256。三方的 40,000 张训练图按数据方轮转进行随机裁剪并缩放至 224×224。5,000 张验证图用于计算 Top-1 和交叉熵。5,000 张公开图和官方测试集均不参与。报告区分初始越界与相对初始新增的验证越界。
 - 默认根目录为 `$HOME/home`，可用 `VIT21K_BASE` 覆盖。模型目录为 `tmp/hattn-b16-imagenet-subset-36-v1/train-feature`，数据文件为 `datasets/cifar-100-python.tar.gz`，划分文件为 `tmp/cifar100-transfer-splits-v1.json`。与 MeZO 共用 `HATTN_IN_OUT`、`CIFAR100_ARCHIVE`、`CIFAR100_SPLITS` 覆盖项。
-- 默认输出根目录为 `$HOME/home/tmp/g2-vitb16-cifar100-zo-muon-v1`。第二阶段报告位于 `run/q*/report.json`，预实验报告位于 `pilot/q*/report.json`，冒烟测试使用 `smoke`。若预实验设置过 `G2_CIFAR100_MUON_OUT`，续跑和查状态时请沿用该值。
+- 默认输出根目录为 `$HOME/home/tmp/g2-vitb16-cifar100-zo-muon-v1`。三个阶段分别使用 `pilot`、`run` 和 `extend` 子目录，冒烟测试使用 `smoke`。若预实验设置过 `G2_CIFAR100_MUON_OUT`，续跑和查状态时请沿用该值。
