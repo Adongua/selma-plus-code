@@ -81,7 +81,7 @@ def publish(path, text):
     Path(tmp.name).replace(path)
 
 
-def collect(root, smoke=False, expected=None):
+def collect(root, smoke=False, expected=None, estimate=False):
     common, means, progress, warnings = dict(expected or {}), {}, [], []
     repeats = (1,) if smoke else REPEATS
     for method, q, key in variants():
@@ -100,6 +100,8 @@ def collect(root, smoke=False, expected=None):
                     warnings.append(f'Failed {path}')
                 continue
             steps.append(check(r, method, q, repeat, smoke))
+            if q and r.get('estimated_probes', False) != estimate:
+                raise ValueError(f'Incompatible measurement mode in {path}')
             shared = {k: r[k] for k in ('source', 'provider', 'backend', 'truncation', 'torch_version',
                                          'gpu_names', 'visible_devices')}
             if not smoke:
@@ -122,7 +124,9 @@ def collect(root, smoke=False, expected=None):
         progress.append(f'{key:<13} {len(steps)}/{len(repeats)}  ' + ' | '.join(states))
     title = ('CPU fixture · single update · smoke only' if smoke else
              'ViT-B/16 · Tiny-ImageNet · BS=4 · mean of 3 independent first updates')
-    note = ('Online estimates, decimal GB, single host. Forward includes all q+1 passes for ZO. '
+    note = (('ZO forward extrapolated from one baseline and one probe; optimizer uses synthetic coefficients. '
+             if estimate else '') +
+            'Online estimates, decimal GB, single host. Forward includes all q+1 passes for ZO. '
             'LP backward includes the classifier gradient. Cost measurements only.')
     lines = [title, note, str(root), *progress, *warnings]
     for q in QS:
@@ -196,7 +200,7 @@ def run(a, root, smoke):
         if a.student/'best.pt' in required:
             expected['student_sha256'] = digest(a.student/'best.pt')
     with exclusive(root):
-        collect(root, smoke, expected)
+        collect(root, smoke, expected, a.estimate)
         for repeat in repeats:
             for method, q, key in jobs:
                 output = root/key/str(repeat)
@@ -218,7 +222,7 @@ def run(a, root, smoke):
                 job.dataset = 'fixture' if smoke else 'tiny-imagenet'
                 print('启动', key, f'#{repeat}', output, flush=True)
                 launch(job)
-                collect(root, smoke)
+                collect(root, smoke, estimate=a.estimate)
 
 
 def main():
@@ -229,6 +233,7 @@ def main():
     parser.add_argument('--repeat', type=int, choices=REPEATS)
     parser.add_argument('--wait-free', action='store_true')
     parser.add_argument('--retry', action='store_true')
+    parser.add_argument('--estimate', action='store_true', help='measure ZO stages and extrapolate probes')
     for name in ('output', 'archive', 'splits', 'checkpoint', 'student'):
         parser.add_argument('--'+name, required=True, type=Path)
     a = parser.parse_args()
@@ -236,11 +241,13 @@ def main():
         parser.error('Choose distinct methods from ' + ', '.join(METHODS))
     smoke = a.command == 'smoke'
     root = a.output.resolve()
+    if a.estimate:
+        root = root/'estimated'
     if smoke:
         root = root/'smoke'
     if a.command != 'status':
         run(a, root, smoke)
-    print(collect(root, smoke), flush=True)
+    print(collect(root, smoke, estimate=a.estimate), flush=True)
 
 
 if __name__ == '__main__':

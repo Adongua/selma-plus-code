@@ -123,8 +123,18 @@ def measure(rank, a, crypten, device, meter, ops, metadata):
         x = share(images, (4, *spec['image_shape']), src=OWNER)
         if a.q:
             directions = muon.Directions(trainable, a.q, scale, device)
-        for i in range(a.q + 1):
-            ops.params = weights if not i else directions.probe(weights, i-1)
+        scaled = bool(a.q and getattr(a, 'estimate', False))
+        baseline_cost = probe_cost = None
+        for i in range(2 if scaled else a.q + 1):
+            if scaled and i == 1:
+                baseline_cost = meter.finish(start)
+                start = meter.start()
+            if scaled and i == 1:
+                direction_start = meter.start()
+                ops.params = directions.probe(weights, i-1)
+                first_direction = meter.finish(direction_start)
+            else:
+                ops.params = weights if not i else directions.probe(weights, i-1)
             h = features(spec, ops, x)
             if not a.q:
                 h = crypten.cat([h, h[:, :1]*0+1], dim=1)
@@ -140,12 +150,27 @@ def measure(rank, a, crypten, device, meter, ops, metadata):
             ops.params = weights
             if i < a.q:
                 progress('forward', i+1)
+        if scaled:
+            probe_cost = meter.finish(start)
+            start = meter.start()
+            for i in range(1, a.q):
+                directions.probe(weights, i)
+            if rank == OWNER:
+                # Public synthetic loss differences exercise the optimizer at the
+                # requested q. They do not represent a real training update.
+                losses = [losses[0]] + [losses[0] + muon.SIGMA * (i+1)/a.q
+                                        for i in range(a.q)]
+            overhead = meter.finish(start)
+            local['forward'] = {k: baseline_cost[k] + a.q*(probe_cost[k]-first_direction[k])
+                                + first_direction[k] + overhead[k]
+                                for k in baseline_cost}
         if not a.q:
             grad = None
             if rank == OWNER:
                 grad = (opened.softmax(1)-F.one_hot(labels, spec['classes']))/4
             slope = share(grad, (4, spec['classes']), 24, OWNER)
-    local['forward'] = meter.finish(start)
+    if not (a.q and getattr(a, 'estimate', False)):
+        local['forward'] = meter.finish(start)
     if a.q:
         local['backward'] = {k: 0 for k in local['forward']}
     else:
@@ -169,7 +194,8 @@ def measure(rank, a, crypten, device, meter, ops, metadata):
     loss = losses[0].cpu() if rank == OWNER else torch.zeros((), dtype=torch.double)
     dist.broadcast(loss, src=OWNER)
     if rank == 0:
-        report.update(status='completed', public_ce=loss.item(), numerical_failures=failures, steps=[result])
+        report.update(status='completed', public_ce=loss.item(), numerical_failures=failures, steps=[result],
+                      estimated_probes=bool(a.q and getattr(a, 'estimate', False)))
         write_json(path, report)
         trace.event('completed', **result['total'])
 

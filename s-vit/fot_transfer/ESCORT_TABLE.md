@@ -26,6 +26,17 @@ bash s-vit/fot_transfer/run_escort_table.sh status
 
 ## 分批运行
 
+### 分阶段估算
+
+在 `run` 或 `status` 后加入 `--estimate`。结果写入原输出目录下的 `estimated/`，与完整实测分开。SFT、PT 和 LP 每次仍完整测量一个更新。ZO 每个 q 和每次重复分别测量一次未扰动前向、一次扰动前向，以及其余方向的生成和施加开销。按 q 倍计算扰动前向，优化器完整执行一次。优化器采用公开的合成损失差来构造系数，所得更新不表示真实训练步骤。输入分享只计一次。此表为分阶段估算，不是完整单步实测。
+
+```bash
+CUDA_VISIBLE_DEVICES=0,2,3 bash s-vit/fot_transfer/run_escort_table.sh run --estimate --wait-free
+bash s-vit/fot_transfer/run_escort_table.sh status --estimate
+```
+
+三种 ZO 方法、两个 q、三次重复共测量 36 次 G2 前向，另有 LP 的三次前向。以此前每次约 2,371 秒粗估，G2 前向合计约 25.7 小时，另外还有基线、优化器和加载时间。不同方向和运行条件的时间差不会由单次扰动前向的倍乘反映。
+
 下列命令可以按需选用。脚本会跳过已完成的测量。同一输出目录只允许一个运行队列。中断后先看状态，确认旧进程已退出，再用 `--retry` 保存未完成目录并从头重测受影响的那一次。
 
 ```bash
