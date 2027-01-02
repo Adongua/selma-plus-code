@@ -42,14 +42,14 @@ def values(row):
     return [v for s in row for v in (f"{s['online_est_s']:.3f}", f"{s['online_est_bytes']/1e9:.6f}")]
 
 
-def render(rows):
+def render(rows, methods=METHODS):
     md = ['| Method | ' + ' | '.join(f'{s} (s) | {s} (GB)' for s in STAGES) + ' |',
           '| --- |' + ' ---: |'*8]
     tex = [r'\begin{tabular}{l*{8}{r}}', r'\toprule',
            ' & ' + ' & '.join(r'\multicolumn{2}{c}{'+s+'}' for s in STAGES) + r' \\',
            r'\cmidrule(lr){2-3}\cmidrule(lr){4-5}\cmidrule(lr){6-7}\cmidrule(lr){8-9}',
            'Method' + ' & Time (s) & Comm. (GB)'*4 + r' \\', r'\midrule']
-    for key, label in METHODS.items():
+    for key, label in methods.items():
         cells = [label]+values(rows.get(key))
         md.append('| ' + ' | '.join(cells) + ' |')
         tex.append(' & '.join(cells) + r' \\')

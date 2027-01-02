@@ -72,7 +72,9 @@ def _norm(x, params, name, epsilon):
 
 
 def forward(spec, params, image, prompt=None, *, softmax_scale=256, gelu_bound=12.0,
-            gelu_method='chebyshev16', trace=None):
+            gelu_method='chebyshev16', trace=None, prompt_tokens=None):
+    if prompt is not None and prompt_tokens is not None:
+        raise ValueError('Choose one prompt layout')
     if gelu_method not in ('chebyshev16', 'erf'):
         raise ValueError('unknown GeLU method')
     stem = 'vit.embeddings.patch_embeddings.projection'
@@ -95,6 +97,11 @@ def forward(spec, params, image, prompt=None, *, softmax_scale=256, gelu_bound=1
         trace('prompt', x)
     cls = params['vit.embeddings.cls_token'] + x.narrow(1, 0, 1) * 0
     x = cat([cls, x], dim=1) + params['vit.embeddings.position_embeddings']
+    if prompt_tokens is not None:
+        # Shallow VPT inserts trainable tokens after the positioned CLS.
+        cls = x.narrow(1, 0, 1)
+        prefix = prompt_tokens.reshape(1, -1, spec['dim']) + cls * 0
+        x = cat([cls, prefix, x.narrow(1, 1, spec['patches'])], dim=1)
     if trace:
         trace('tokens', x)
     heads, width = spec['heads'], spec['dim'] // spec['heads']

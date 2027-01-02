@@ -165,6 +165,10 @@ class SecretOps:
                 with self.span('ring3_prepare', 'lsa'):
                     mat = prepare_lsa(self.base, shape, shape[-1]**-.5, FixedPointProfile(input_bound=16))
                 group = secure_lsa(self.base, qr, kr, vr, mat)
+            elif spec.get('prompt_tokens', 0):
+                prefix = 1 + spec['prompt_tokens']
+                patches = mixer_attention(vr[:, :, prefix:], tuple(spec['grid']), False)
+                group = torch.cat((vr[:, :, :prefix], patches), dim=2)
             else:
                 group = mixer_attention(vr, tuple(spec['grid']), True)
             wrapped = from_share(group, 17)

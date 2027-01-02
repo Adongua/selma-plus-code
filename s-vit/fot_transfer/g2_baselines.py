@@ -87,7 +87,7 @@ def first_step(crypten, trainable, chunk, trace):
     return failures
 
 
-def measure(rank, a, crypten, device, meter):
+def measure(rank, a, crypten, device, meter, *, shallow=False, metadata=None):
     trace = ProgressTrace(rank == 0, device)
     params, package = {}, [None]
     if rank == 0:
@@ -105,17 +105,28 @@ def measure(rank, a, crypten, device, meter):
     weights = {}
     for name, shape in shapes.items():
         w = params.pop(name).to(device) if rank == 0 else torch.zeros(shape, dtype=torch.double, device=device)
-        weights[name] = crypten.cryptensor(w, src=0, device=device, precision=20, requires_grad=a.method=='sft')
-    prompt = None
+        train = a.method == 'sft' or (shallow and name.startswith('classifier.'))
+        weights[name] = crypten.cryptensor(w, src=0, device=device, precision=20, requires_grad=train)
+    prompt = tokens = None
+    trainable = weights
     if a.method == 'pt':
-        prompt = crypten.cryptensor(torch.zeros(spec['patches'], spec['dim'], device=device),
-                                    src=0, precision=20, device=device, requires_grad=True)
-    trainable = weights if prompt is None else {'prompt': prompt}
+        if shallow:
+            init = initialize(spec, dict(head_std=.001, tokens=3, prompt_std=.05), SEED, 'cpu')
+            tokens = crypten.cryptensor(init['fozo_joint']['prompt'].to(device), src=0,
+                                        precision=20, device=device, requires_grad=True)
+            trainable = {k: w for k, w in weights.items() if k.startswith('classifier.')}
+            trainable['prompt'] = tokens
+        else:
+            prompt = crypten.cryptensor(torch.zeros(spec['patches'], spec['dim'], device=device),
+                                        src=0, precision=20, device=device, requires_grad=True)
+            trainable = {'prompt': prompt}
     report = dict(method=a.method, dataset=a.dataset, spec=spec, source=batch[0], owner=OWNER,
                   device=a.device, batch_size=4, seed=SEED, lr=CONFIG.lr, epsilon=CONFIG.epsilon,
                   provider=crypten.cfg.mpc.provider, precision_bits=20, target_steps=1, warmup=0,
                   trainable_parameters=sum(v.numel() for v in trainable.values()),
                   adam_chunk=a.chunk, steps=[], cost_only=True)
+    if metadata:
+        report.update(metadata)
     local = {}
 
     def stage(name):
@@ -133,7 +144,7 @@ def measure(rank, a, crypten, device, meter):
     start = stage('forward')
     with trace.heartbeat():
         x = crypten.cryptensor(images, src=OWNER, device=device, precision=20)
-        logits = forward(spec, weights, x, prompt, gelu_method='erf')
+        logits = forward(spec, weights, x, prompt, gelu_method='erf', prompt_tokens=tokens)
         if not logits.requires_grad:
             raise RuntimeError('Detached MPC logits')
         opened = open_to(logits, OWNER)
@@ -141,9 +152,15 @@ def measure(rank, a, crypten, device, meter):
         if rank == OWNER:
             if not torch.isfinite(opened).all():
                 raise ArithmeticError('Nonfinite logits')
+            if metadata:
+                ce = F.cross_entropy(opened, labels)
             grad = (opened.softmax(1)-F.one_hot(labels, spec['classes'])) / 4
         slope = crypten.cryptensor(grad, src=OWNER, device=device, precision=20)
     local['forward'] = meter.finish(start)
+    if metadata:
+        loss = ce.cpu() if rank == OWNER else torch.zeros((), dtype=torch.double)
+        dist.broadcast(loss, src=OWNER)
+        report['public_ce'] = loss.item()
     start = stage('backward')
     with trace.heartbeat():
         logits.backward(slope)
